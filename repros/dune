@@ -1,0 +1,6 @@
+; ocaml-multicore/eio#1014, on the host's network: run on Windows against
+; eio_windows before and after the PR, and on Linux and macOS as the control.
+
+(executable
+ (name r1014)
+ (libraries eio eio_main eio.unix cstruct unix))

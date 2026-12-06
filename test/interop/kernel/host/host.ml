@@ -3,9 +3,11 @@
    dune build @test/interop/kernel/host/host-conformance *)
 
 let os () =
-  match In_channel.input_all (Unix.open_process_in "uname -s") with
-  | "Darwin\n" -> `Macos
-  | _ -> `Linux
+  if Sys.win32 then `Windows
+  else
+    match In_channel.input_all (Unix.open_process_in "uname -s") with
+    | "Darwin\n" -> `Macos
+    | _ -> `Linux
 
 let () =
   let os = os () in

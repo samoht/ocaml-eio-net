@@ -1,0 +1,117 @@
+name: Eio PR 1014
+
+# ocaml-multicore/eio#1014 (retry unconnected UDP receives after an ICMP
+# reset) against its base, on windows-latest, so a difference is the PR's:
+# - repro: repros/r1014.ml, the cases of #988 and around it;
+# - conformance: Eio_net_chaos.conformance on eio_windows's own network,
+#   against the Windows column of test/interop/kernel/traces;
+# - record: the Windows column recorded again, uploaded to diff.
+on:
+  workflow_dispatch:
+  push:
+    branches: [eio-pr-1014]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BASE: git+https://github.com/ocaml-multicore/eio.git#bbe764142bcc1cb3799de2993ff7d83eefe65352
+  PR: git+https://github.com/avsm/eio.git#6dcf5dd15d11a164ef844a4d1da1c8f607fe64ec
+
+jobs:
+  repro:
+    name: Repro (${{ matrix.eio }})
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        eio: [base, pr]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: '5.4'
+      - shell: bash
+        run: |
+          url=${{ matrix.eio == 'pr' && '$PR' || '$BASE' }}
+          for p in eio eio_windows eio_main; do opam pin add -yn $p.dev "$url"; done
+      - run: opam install -y dune eio eio_windows eio_main cstruct
+      - run: opam exec -- dune build ./repros/r1014.exe
+      - shell: bash
+        run: |
+          set +e
+          ./_build/default/repros/r1014.exe 2>&1 | tee repro-${{ matrix.eio }}.txt
+          echo "exit ${PIPESTATUS[0]}" | tee -a repro-${{ matrix.eio }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repro-${{ matrix.eio }}
+          path: repro-${{ matrix.eio }}.txt
+
+  conformance:
+    name: Host conformance (${{ matrix.eio }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        eio: [base, pr]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: '5.4'
+      - run: Remove-Item C:\Strawberry\perl\bin\pkg-config*
+      - shell: bash
+        run: |
+          url=${{ matrix.eio == 'pr' && '$PR' || '$BASE' }}
+          for p in eio eio_windows eio_main; do opam pin add -yn $p.dev "$url"; done
+      - run: opam install -y . --deps-only --with-test
+      - run: opam exec -- dune build ./test/interop/kernel/host/host.exe
+      - shell: bash
+        timeout-minutes: 100
+        run: |
+          set +e
+          ./_build/default/test/interop/kernel/host/host.exe 2>&1 | tee conformance-${{ matrix.eio }}.txt
+          echo "exit ${PIPESTATUS[0]}" | tee -a conformance-${{ matrix.eio }}.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-${{ matrix.eio }}
+          path: conformance-${{ matrix.eio }}.txt
+
+  record:
+    name: Record traces (${{ matrix.eio }})
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        eio: [base, pr]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: '5.4'
+      - shell: bash
+        run: |
+          url=${{ matrix.eio == 'pr' && '$PR' || '$BASE' }}
+          for p in eio eio_windows; do opam pin add -yn $p.dev "$url"; done
+      - run: opam install -y dune eio eio_windows hermetic cstruct fmt mtime ipaddr
+      - run: opam exec -- dune build @test/interop/kernel/regen-traces
+        timeout-minutes: 120
+        env:
+          REGEN: '1'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: traces-${{ matrix.eio }}
+          path: test/interop/kernel/traces/
