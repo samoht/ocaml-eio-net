@@ -33,22 +33,33 @@ let receive ~sw ~max_fds ~max_length flow =
   in
   go []
 
-(* The directory that holds [path], opened through [path]'s own capability, so
-   that a confined directory confines its resolution, and [path]'s base name.
-   Opening it for reading gives the descriptor the system calls below resolve
-   the name from. [fn] names the caller in a message. *)
+(* [path]'s base name. [fn] names the caller in a message. *)
+let base ~fn path =
+  match Fpath.basename path with
+  | "" -> Fmt.invalid_arg "%s: path is %a, which names no file" fn Fpath.pp path
+  | name -> name
+
+(* The directory that holds [path], opened for reading on [sw], which gives the
+   descriptor the system calls below resolve [path]'s base name from. *)
 let parent ~fn ~sw path =
-  match Eio.Path.split path with
-  | Some (dir, name) when name <> "." && name <> ".." -> (
-      let flow = Eio.Path.open_in ~sw dir in
-      match Eio_unix.Resource.fd_opt flow with
-      | Some fd -> (fd, name)
-      | None ->
-          Fmt.invalid_arg
-            "%s: path is in %a, which is not a directory of the host" fn
-            Eio.Path.pp dir)
-  | _ ->
-      Fmt.invalid_arg "%s: path is %a, which names no file" fn Eio.Path.pp path
+  let name = base ~fn path in
+  let dir =
+    eio (fun () ->
+        Unix.openfile
+          (Fpath.to_string (Fpath.parent path))
+          [ Unix.O_RDONLY; Unix.O_CLOEXEC ]
+          0)
+  in
+  (Eio_unix.Fd.of_unix ~sw ~close_unix:true dir, name)
+
+(* A path an address holds is connected by that address, as connect_at_dir
+   connects a base name, refusing a symbolic link: its directory is then
+   searched, never read. *)
+let connect_by_address sock path =
+  let p = Fpath.to_string path in
+  if (Unix.lstat p).st_kind = S_LNK then
+    raise (Unix.Unix_error (ELOOP, "connect", p));
+  Unix.connect sock (Unix.ADDR_UNIX p)
 
 (* unix-socket.c, unix_sockaddr_init reaches a long path from its directory
    (local_stubs.c). The socket is non-blocking, so each attempt returns at
@@ -58,14 +69,22 @@ let parent ~fn ~sw path =
 let max_pause = 0.1
 
 let connect ?(wait = true) ~sw ~net:_ path =
+  let fn = "Eio_net_unix.Local.connect" in
+  let name = base ~fn path in
   let sock = eio (fun () -> Unix.socket ~cloexec:true PF_UNIX SOCK_STREAM 0) in
   match
     Unix.set_nonblock sock;
-    Eio.Switch.run ~name:"Eio_net_unix.Local.connect" @@ fun dsw ->
-    let dir, name = parent ~fn:"Eio_net_unix.Local.connect" ~sw:dsw path in
-    Eio_unix.Fd.use_exn "Eio_net_unix.Local.connect" dir @@ fun dir ->
+    Eio.Switch.run ~name:fn @@ fun dsw ->
+    let connect_once =
+      if String.length (Fpath.to_string path) <= max_path_length then fun () ->
+        connect_by_address sock path
+      else
+        let dir, name = parent ~fn ~sw:dsw path in
+        fun () ->
+          Eio_unix.Fd.use_exn fn dir (fun dir -> connect_at_dir dir sock name)
+    in
     let rec attempt pause =
-      match connect_at_dir dir sock name with
+      match connect_once () with
       | () -> ()
       | exception Unix.Unix_error (EINPROGRESS, _, _) -> (
           Eio_unix.await_writable sock;
@@ -180,7 +199,7 @@ end
 let listening_handler = Eio_unix.Pi.listening_socket_handler (module Listening)
 
 let listen ?(replace = false) ~sw ~net:_ ~backlog ~perm path =
-  let addr = `Unix (Option.value (Eio.Path.native path) ~default:(snd path)) in
+  let addr = `Unix (Fpath.to_string path) in
   let dir, name = parent ~fn:"Eio_net_unix.Local.listen" ~sw path in
   (* The lock on [name.lock] is the listener's claim on [name]: taken before
      the name is examined, it excludes every other claim until it is closed. *)

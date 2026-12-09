@@ -3,7 +3,7 @@
  (public_name eio-net.unix)
  (enabled_if
   (= %{os_type} Unix))
- (libraries eio-net eio eio.unix cstruct bytesrw ipaddr fmt unix)
+ (libraries eio-net eio eio.unix cstruct bytesrw fpath ipaddr fmt unix)
  (foreign_stubs
   (language c)
   (names sendmsg_batch writev_offload local_stubs interface_stubs)))
