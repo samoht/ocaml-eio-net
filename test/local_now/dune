@@ -1,0 +1,6 @@
+(test
+ (name test)
+ (package eio-net)
+ (build_if
+  (= %{os_type} Unix))
+ (libraries eio-net.unix eio eio.unix eio_main alcotest fmt fpath unix))
