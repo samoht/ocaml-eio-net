@@ -114,10 +114,11 @@ let options =
       ~samples:[ Sample (O.SO_OOBINLINE, true) ]
       (Stored_only "Eio sends no urgent data, so `SO_OOBINLINE` acts on none.");
     both "The `reuse_port` argument"
-      (Unsupported
-         "`listen` and `datagram_socket` refuse `reuse_port` with \
-          `Invalid_argument`, where the kernel shares the address between \
-          sockets.");
+      (Approximated
+         "`datagram_socket` shares an address among UDP sockets that all have \
+          `reuse_port`, handing a datagram to the member its source port \
+          picks, where the kernel hashes the whole source. `listen` refuses \
+          `reuse_port` with `Invalid_argument`.");
     both "`SO_REUSEPORT`"
       ~samples:[ Sample (O.SO_REUSEPORT, true) ]
       (Stored_only "");

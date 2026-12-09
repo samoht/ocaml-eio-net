@@ -33,7 +33,7 @@ class of each option against what a connection does.
 | `SO_KEEPALIVE` | modelled | modelled |
 | `SO_DONTROUTE` | stored only | stored only |
 | `SO_OOBINLINE` | stored only (14) | stored only (14) |
-| The `reuse_port` argument | unsupported (15) | unsupported (15) |
+| The `reuse_port` argument | approximated (15) | approximated (15) |
 | `SO_REUSEPORT` | stored only | stored only |
 | `SO_SNDBUF` and `SO_RCVBUF` | approximated (16) | approximated (17) |
 | `SO_RCVLOWAT` | stored only (18) | stored only (18) |
@@ -99,8 +99,10 @@ Notes:
 13. A bind looks at the `reuse_addr` argument of `listen` and `datagram_socket`
     only, not at `SO_REUSEADDR` among a connect's options.
 14. Eio sends no urgent data, so `SO_OOBINLINE` acts on none.
-15. `listen` and `datagram_socket` refuse `reuse_port` with `Invalid_argument`,
-    where the kernel shares the address between sockets.
+15. `datagram_socket` shares an address among UDP sockets that all have
+    `reuse_port`, handing a datagram to the member its source port picks, where
+    the kernel hashes the whole source. `listen` refuses `reuse_port` with
+    `Invalid_argument`.
 16. `SO_SNDBUF` and `SO_RCVBUF` read back as Linux keeps them, and a TCP
     connection's queue is within 15% of what Linux holds in writes of 1 KiB.
 17. `SO_SNDBUF` and `SO_RCVBUF` read back as macOS keeps them, but are not

@@ -425,7 +425,12 @@ val pair :
       datagram reaches the one bound at the address itself, then the IPv4
       wildcard, then the IPv6 one. Of those bound at the same address it reaches
       the latest, and once that one closes the one before.
-    - [datagram_socket] with [reuse_port] raises [Invalid_argument].
+    - UDP sockets bound at one address, each with [reuse_port], share it as a
+      reuseport group: a datagram reaches the member whose index, in bind order,
+      is its source port modulo their number, so one source always reaches the
+      same member, and a member that closes leaves its share to the others. A
+      socket without [reuse_port] meets the group's address in use. Under
+      Windows, [datagram_socket] with [reuse_port] raises [Invalid_argument].
     - Finishing the switch passed to [datagram_socket] closes the socket and
       frees its address. A send, a receive or a shutdown on it then raises
       [Invalid_argument].
