@@ -1,3 +1,9 @@
+## Unreleased
+
+### Added
+
+- `Eio_net_addr.string_of_datagram` and `datagram_of_string` give a datagram address a byte form that two equal addresses share, to key a table of peers (#22)
+
 ## 0.2.1 (23/11/2026)
 
 ### Fixed
