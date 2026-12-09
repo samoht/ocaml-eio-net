@@ -111,6 +111,12 @@ val listen :
 
     @raise Invalid_argument as {!connect} does. *)
 
+val claim : Fpath.t -> Fpath.t
+(** [claim path] is [path.lock], the file on which {!listen} holds the exclusive
+    [flock(2)] that claims [path]. The lock is held for as long as the listener
+    lives, whether or not [path] itself still exists, so a successor that waits
+    for the lock waits for the end of the claim. *)
+
 val receive :
   sw:Eio.Switch.t ->
   max_fds:int ->

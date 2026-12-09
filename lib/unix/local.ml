@@ -197,17 +197,18 @@ module Listening = struct
 end
 
 let listening_handler = Eio_unix.Pi.listening_socket_handler (module Listening)
+let claim path = Fpath.add_ext "lock" path
 
 let listen ?(replace = false) ~sw ~net:_ ~backlog ~perm path =
   let addr = `Unix (Fpath.to_string path) in
   let dir, name = parent ~fn:"Eio_net_unix.Local.listen" ~sw path in
-  (* The lock on [name.lock] is the listener's claim on [name]: taken before
+  (* The lock on [claim path] is the listener's claim on [name]: taken before
      the name is examined, it excludes every other claim until it is closed. *)
   let lock, sock, id =
     Eio_unix.Fd.use_exn "Eio_net_unix.Local.listen" dir @@ fun dir ->
     eio @@ fun () ->
     Eio_unix.run_in_systhread ~label:"local-listen" (fun () ->
-        let lock = lock_at dir (name ^ ".lock") in
+        let lock = lock_at dir (Fpath.basename (claim path)) in
         match bind_and_place dir ~replace ~backlog ~perm name with
         | sock, id -> (lock, sock, id)
         | exception e ->

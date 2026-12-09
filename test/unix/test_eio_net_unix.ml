@@ -830,6 +830,25 @@ let test_local_listen_lock_outlives_name () =
     ->
       ()
 
+(* Local.claim names the file whose lock is a listener's claim: the claim
+   is [path.lock], and a second listener takes the name once the first one's
+   claim is moved out of its way. *)
+let test_local_claim () =
+  Eio_main.run @@ fun env ->
+  let net = Eio.Stdenv.net env in
+  let dir = Filename.temp_dir "claim" "" in
+  let p = Filename.concat dir "s" in
+  Alcotest.(check string)
+    "the claim" (p ^ ".lock")
+    (Fpath.to_string (Eio_net_unix.Local.claim (Fpath.v p)));
+  Eio.Switch.run @@ fun sw ->
+  ignore (listen ~sw ~net p);
+  Unix.unlink p;
+  Unix.rename
+    (Fpath.to_string (Eio_net_unix.Local.claim (Fpath.v p)))
+    (Filename.concat dir "held");
+  ignore (listen ~sw ~net p)
+
 (* A symbolic link is not a stale socket, even to a caller that asks to
    replace one. Refusing it leaves both the link and its target
    byte-identical; an unconditional unlink would at least remove the link. *)
@@ -1169,6 +1188,8 @@ let suite =
         (local test_local_listen_full_backlog);
       Alcotest.test_case "a local listener's claim outlives its name" `Quick
         (local test_local_listen_lock_outlives_name);
+      Alcotest.test_case "the file of a local listener's claim" `Quick
+        (local test_local_claim);
       Alcotest.test_case "a local listener refuses a symbolic link" `Quick
         (local test_local_listen_symlink);
       Alcotest.test_case "a local listener's lock is no symbolic link" `Quick
