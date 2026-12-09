@@ -1,5 +1,9 @@
 ## Unreleased
 
+### Breaking
+
+- `Eio_net_unix.Local.connect` and `Local.listen` take an `Fpath.t` in place of an Eio path, so a confined Eio directory no longer confines them. `connect` reaches a path that an address holds by that address, and needs only to search its directory, not to read it (#30)
+
 ### Added
 
 - `Eio_net_addr.string_of_datagram` and `datagram_of_string` give a datagram address a byte form that two equal addresses share, to key a table of peers (#22)
