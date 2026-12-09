@@ -57,6 +57,52 @@ let test_connected_datagram_backpressure () =
   Unix.close fa;
   Unix.close fb
 
+(* A send that backpressure parks yields to the receiving fiber, which reads
+   into the channel while the outgoing frame is still pending. The frame the
+   peer gets is the one sent: a channel whose receive reused the send's scratch
+   buffers would transmit the datagram it just received instead. The peer's
+   full receive queue forces the interleaving. *)
+let test_connected_datagram_send_survives_receive () =
+  Eio_main.run @@ fun _env ->
+  Eio.Switch.run @@ fun sw ->
+  let fa, fb = Unix.socketpair Unix.PF_UNIX Unix.SOCK_DGRAM 0 in
+  Fun.protect
+    ~finally:(fun () ->
+      Unix.close fa;
+      Unix.close fb)
+    (fun () ->
+      ignore (Unix.send_substring fb "inbound" 0 7 []);
+      Unix.set_nonblock fa;
+      (* The parked frame is as long as each filler, so the datagram that
+         found the queue full could not fit either. *)
+      let outbound = String.make 512 'o' and filler = String.make 512 'f' in
+      let rec fill n =
+        match Unix.send_substring fa filler 0 (String.length filler) [] with
+        | _ -> fill (n + 1)
+        | exception
+            Unix.Unix_error
+              ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.ENOBUFS), _, _) ->
+            n
+      in
+      let fillers = fill 0 in
+      let a = Eio_net_unix.Frame.of_connected_datagram_fd ~sw fa in
+      let peer = Eio_unix.Net.import_socket_datagram ~sw ~close_unix:false fb in
+      let buf = Cstruct.create 1024 in
+      Eio.Fiber.both
+        (fun () ->
+          Eio_net.Frame.send_batch a [ [ Cstruct.of_string outbound ] ])
+        (fun () ->
+          Alcotest.(check (list string))
+            "the channel receives the peer's datagram" [ "inbound" ]
+            (Eio_net.Frame.recv_batch a);
+          for _ = 1 to fillers do
+            ignore (Eio.Net.recv peer buf)
+          done;
+          let _, n = Eio.Net.recv peer buf in
+          Alcotest.(check string)
+            "the parked send delivers its own frame" outbound
+            (Cstruct.to_string ~len:n buf)))
+
 (* Each end sends while it receives, as a packet channel is used: a frame
    waiting to go out is not overwritten by one coming in. *)
 let test_connected_datagram_duplex () =
@@ -1104,6 +1150,8 @@ let suite =
         test_connected_datagram_oversized_send;
       Alcotest.test_case "connected datagram backpressure" `Quick
         test_connected_datagram_backpressure;
+      Alcotest.test_case "a parked send survives a receive" `Quick
+        test_connected_datagram_send_survives_receive;
       Alcotest.test_case "reject excessive datagram batch" `Quick
         test_connected_datagram_rejects_excessive_batch;
     ] )
