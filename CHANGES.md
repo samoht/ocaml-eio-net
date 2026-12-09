@@ -6,6 +6,7 @@
 - `Eio_net_mem` shares an address among UDP sockets that all set `reuse_port`, handing each datagram to the member its source port picks, so a test can run a server over several sockets of one address (#23)
 - `Eio_net.Accept.waiting` runs a handler's wait, a long poll's say, with its connection not counted among the loop's `max_connections`, so connections that wait do not stop it serving others (#24)
 - `Eio_net.Progress.restart` makes a transfer's next move start its window, so a response read after local work is timed from its first byte (#25)
+- `Eio_net_unix.unix_error` reads the errno, operation and argument a raw `Unix.Unix_error` or an Eio error keeps, so a caller can tell one kernel error from another (#26)
 
 ## 0.2.1 (23/11/2026)
 
