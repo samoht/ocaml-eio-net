@@ -115,12 +115,12 @@ let rec private_dir_in dir ~attempts =
   | exception Unix.Unix_error (EEXIST, _, _) when attempts > 1 ->
       private_dir_in dir ~attempts:(attempts - 1)
 
-(* Whether nobody listens on the socket [name] of [dir]: an immediate connect
-   is refused, or finds the name gone. A connection, one in progress, a full
-   backlog on Linux (EAGAIN) and every other answer leave its listener alive,
-   or its state unknown. *)
-let stale dir name =
-  let sock = Unix.socket ~cloexec:true PF_UNIX SOCK_STREAM 0 in
+(* Whether nobody listens on, or is bound to, the socket [name] of [dir], of
+   [kind]: an immediate connect is refused, or finds the name gone. A
+   connection, one in progress, a full backlog on Linux (EAGAIN) and every
+   other answer leave its socket alive, or its state unknown. *)
+let stale kind dir name =
+  let sock = Unix.socket ~cloexec:true PF_UNIX kind 0 in
   Fun.protect ~finally:(fun () -> Unix.close sock) @@ fun () ->
   Unix.set_nonblock sock;
   match connect_at_dir dir sock name with
@@ -162,12 +162,41 @@ let bind_and_place dir ~replace ~backlog ~perm name =
     in
     (match id_at dir name with
     | exception Unix.Unix_error (ENOENT, _, _) -> link ()
-    | true, dev', ino' when replace && stale dir name ->
+    | true, dev', ino' when replace && stale SOCK_STREAM dir name ->
         unlink_if dir name (dev', ino');
         link ()
     | _ -> in_use ());
     Unix.set_nonblock sock;
     (dev, ino)
+  with
+  | id -> (sock, id)
+  | exception e ->
+      Unix.close sock;
+      raise e
+
+(* A datagram socket is bound at [path] itself, the base name [name] of [dir],
+   so that the address getsockname(2) and a receiver's recvfrom(2) report is
+   [path]. bind(2) makes its file with the modes the umask leaves, and [perm]
+   is set on it at once. *)
+let bind_in_place dir ~replace ~perm ~name path =
+  let in_use () = raise (Unix.Unix_error (EADDRINUSE, "bind", name)) in
+  (match id_at dir name with
+  | exception Unix.Unix_error (ENOENT, _, _) -> ()
+  | true, dev, ino when replace && stale SOCK_DGRAM dir name ->
+      unlink_if dir name (dev, ino)
+  | _ -> in_use ());
+  let sock = Unix.socket ~cloexec:true PF_UNIX SOCK_DGRAM 0 in
+  match
+    (try Unix.bind sock (Unix.ADDR_UNIX path)
+     with Unix.Unix_error (EADDRINUSE, _, _) -> in_use ());
+    let _, dev, ino = id_at dir name in
+    match chmod_at dir name perm with
+    | () ->
+        Unix.set_nonblock sock;
+        (dev, ino)
+    | exception e ->
+        unlink_if dir name (dev, ino);
+        raise e
   with
   | id -> (sock, id)
   | exception e ->
@@ -224,3 +253,27 @@ let listen ?(replace = false) ~sw ~net:_ ~backlog ~perm path =
       Eio_unix.Fd.use_exn "Eio_net_unix.Local.listen" dir @@ fun dir ->
       ignore_unix_error (fun () -> unlink_if dir name id));
   Eio.Resource.T (Listening.{ socket; addr }, listening_handler)
+
+let bind_datagram ?(replace = false) ~sw ~perm path =
+  let fn = "Eio_net_unix.Local.bind_datagram" in
+  let p = Fpath.to_string path in
+  if String.length p > max_path_length then
+    raise (Eio_unix.Err.v ENAMETOOLONG "bind" p);
+  let dir, name = parent ~fn ~sw path in
+  let lock, sock, id =
+    Eio_unix.Fd.use_exn fn dir @@ fun dir ->
+    eio @@ fun () ->
+    Eio_unix.run_in_systhread ~label:"local-bind" (fun () ->
+        let lock = lock_at dir (Fpath.basename (claim path)) in
+        match bind_in_place dir ~replace ~perm ~name p with
+        | sock, id -> (lock, sock, id)
+        | exception e ->
+            Unix.close lock;
+            raise e)
+  in
+  let _ : Eio_unix.Fd.t = Eio_unix.Fd.of_unix ~sw ~close_unix:true lock in
+  let socket = Eio_unix.Net.import_socket_datagram ~sw ~close_unix:true sock in
+  Eio.Switch.on_release sw (fun () ->
+      Eio_unix.Fd.use_exn fn dir @@ fun dir ->
+      ignore_unix_error (fun () -> unlink_if dir name id));
+  socket

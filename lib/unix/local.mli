@@ -1,4 +1,4 @@
-(** Unix-domain stream sockets.
+(** Unix-domain sockets.
 
     {!connect} and {!listen} take a socket's path. A path that is longer than an
     address holds is reached from the directory that holds it, whose descriptor
@@ -112,10 +112,36 @@ val listen :
     @raise Invalid_argument as {!connect} does. *)
 
 val claim : Fpath.t -> Fpath.t
-(** [claim path] is [path.lock], the file on which {!listen} holds the exclusive
-    [flock(2)] that claims [path]. The lock is held for as long as the listener
-    lives, whether or not [path] itself still exists, so a successor that waits
-    for the lock waits for the end of the claim. *)
+(** [claim path] is [path.lock], the file on which {!listen} and
+    {!bind_datagram} hold the exclusive [flock(2)] that claims [path]. The lock
+    is held for as long as the socket lives, whether or not [path] itself still
+    exists, so a successor that waits for the lock waits for the end of the
+    claim. *)
+
+val bind_datagram :
+  ?replace:bool ->
+  sw:Eio.Switch.t ->
+  perm:int ->
+  Fpath.t ->
+  [ `Unix_fd | Eio_unix.Net.datagram_socket_ty ] Eio.Resource.t
+(** [bind_datagram ~replace ~sw ~perm path] is a datagram socket bound at [path]
+    itself, so that the source address a receiver of its datagrams reads is
+    [path], which reaches it. Its name is claimed as {!listen} claims a
+    listener's: the exclusive [flock(2)] on {!claim} [path] is held from before
+    [path] is examined until the release of [sw] has removed [path], while it is
+    still that socket's file, and closed the socket. A file already at [path] is
+    kept and the bind fails with [EADDRINUSE], unclassified, unless [replace] is
+    [true] (defaults to [false]) and it is a socket nobody is bound to: an
+    immediate connect is refused.
+
+    bind(2) makes the socket's file with the modes the process's umask leaves,
+    and [perm] is set on it at once: in between, a peer the umask admits can
+    send to it. The process's umask is neither read nor changed. A path longer
+    than {!max_path_length} is refused with [ENAMETOOLONG], since no address
+    would reach the socket. A failure is an {!Eio.Io} error, made by
+    {!Eio_unix.Err.v}.
+
+    @raise Invalid_argument as {!connect} does. *)
 
 val receive :
   sw:Eio.Switch.t ->

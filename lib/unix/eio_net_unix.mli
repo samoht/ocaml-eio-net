@@ -8,7 +8,7 @@ module Stream = Stream
 (** Stream writes offloaded to a systhread. *)
 
 module Local = Local
-(** Unix-domain stream sockets. *)
+(** Unix-domain sockets. *)
 
 module Interface = Interface
 (** Interface addresses and their changes. *)
