@@ -706,6 +706,67 @@ let address_in_use f =
     ->
       ()
 
+let bind_datagram ?replace ~sw ?(perm = 0o600) p =
+  Eio_net_unix.Local.bind_datagram ?replace ~sw ~perm (Fpath.v p)
+
+(* A datagram socket bound by Local.bind_datagram is bound at its path, with
+   [perm], so the source a receiver reads is a path it can answer, and its
+   release removes the path. *)
+let test_local_bind_datagram () =
+  Eio_main.run @@ fun _env ->
+  let dir = Filename.temp_dir "datagram" "" in
+  let pa = Filename.concat dir "a" and pb = Filename.concat dir "b" in
+  let recv sock =
+    let buf = Cstruct.create 64 in
+    let src, n = Eio.Net.recv sock buf in
+    (src, Cstruct.to_string ~len:n buf)
+  in
+  Eio.Switch.run (fun sw ->
+      let a = bind_datagram ~sw pa and b = bind_datagram ~sw ~perm:0o660 pb in
+      Alcotest.(check bool)
+        "a socket with its mode" true
+        (match kind_perm pb with Unix.S_SOCK, 0o660 -> true | _ -> false);
+      Eio.Net.send a ~dst:(`Unix pb) [ Cstruct.of_string "ping" ];
+      let src, got = recv b in
+      Alcotest.(check string) "received" "ping" got;
+      Alcotest.(check string)
+        "from the sender's path" ("unix:" ^ pa)
+        (Fmt.str "%a" Eio.Net.Sockaddr.pp src);
+      Eio.Net.send b ~dst:src [ Cstruct.of_string "pong" ];
+      Alcotest.(check string) "answered" "pong" (snd (recv a)));
+  Alcotest.(check bool) "removed on release" false (Sys.file_exists pa)
+
+(* A datagram socket's name is claimed as a listener's is: a second bind
+   fails while the first lives, a socket nobody is bound to is replaced only
+   when the caller asks for it, a file of any other kind never, and a path
+   no address holds is refused. *)
+let test_local_bind_datagram_claim () =
+  Eio_main.run @@ fun _env ->
+  let dir = Filename.temp_dir "claimed" "" in
+  let p = Filename.concat dir "s" in
+  Eio.Switch.run (fun sw ->
+      ignore (bind_datagram ~sw p);
+      address_in_use (fun () ->
+          Eio.Switch.run (fun sw -> bind_datagram ~replace:true ~sw p)));
+  let stale = Filename.concat dir "stale" in
+  let fd = Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_DGRAM 0 in
+  Unix.bind fd (Unix.ADDR_UNIX stale);
+  Unix.close fd;
+  address_in_use (fun () -> Eio.Switch.run (fun sw -> bind_datagram ~sw stale));
+  Eio.Switch.run (fun sw -> ignore (bind_datagram ~replace:true ~sw stale));
+  let file = Filename.concat dir "file" in
+  Out_channel.with_open_bin file (fun oc -> output_string oc "data");
+  address_in_use (fun () ->
+      Eio.Switch.run (fun sw -> bind_datagram ~replace:true ~sw file));
+  match
+    Eio.Switch.run (fun sw ->
+        bind_datagram ~sw (of_length (Eio_net_unix.Local.max_path_length + 1)))
+  with
+  | _ -> Alcotest.fail "bound a path no address holds"
+  | exception
+      Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.ENAMETOOLONG, _, _)), _) ->
+      ()
+
 (* A socket nobody listens on is replaced only when the caller asks for it:
    otherwise the listen fails with the EADDRINUSE Eio.Net.listen would raise,
    the socket untouched. A live listener keeps its socket and its clients,
@@ -1190,6 +1251,10 @@ let suite =
         (local test_local_listen_lock_outlives_name);
       Alcotest.test_case "the file of a local listener's claim" `Quick
         (local test_local_claim);
+      Alcotest.test_case "a local datagram socket at its path" `Quick
+        (local test_local_bind_datagram);
+      Alcotest.test_case "a local datagram socket's claim" `Quick
+        (local test_local_bind_datagram_claim);
       Alcotest.test_case "a local listener refuses a symbolic link" `Quick
         (local test_local_listen_symlink);
       Alcotest.test_case "a local listener's lock is no symbolic link" `Quick
