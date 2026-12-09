@@ -13,6 +13,7 @@
   eio_main
   alcotest
   fmt
+  fpath
   ipaddr
   cstruct
   loopback

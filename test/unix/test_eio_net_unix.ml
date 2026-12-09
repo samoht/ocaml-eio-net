@@ -446,63 +446,63 @@ let deep n =
 
 (* Git reaches a socket by a path of any length (unix-socket.c). Here one of
    more than 200 bytes, which no sockaddr_un holds (104 bytes on macOS, 108
-   on Linux), reached through the directory capability that holds it, and a
-   short one, reached through the network and through its directory. *)
+   on Linux), reached from the directory that holds it, and a short one, reached
+   through the network and by Local, by its address. *)
 let test_local_connect () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
   let long = Filename.concat (deep 200) "socket" in
   Alcotest.(check bool) "longer than an address" true (String.length long > 200);
   with_server ~sw long (fun () ->
       Alcotest.(check string)
         "a long path" "echo:ping"
-        (exchange_at ~sw ~net Eio.Path.(fs / long)));
+        (exchange_at ~sw ~net (Fpath.v long)));
   let short = Filename.concat (Filename.temp_dir "short" "") "socket" in
   with_server ~sw short (fun () ->
       Alcotest.(check string)
         "a short path" "echo:ping" (exchange ~sw ~net short);
       Alcotest.(check string)
-        "a short path, through its directory" "echo:ping"
-        (exchange_at ~sw ~net Eio.Path.(fs / short)))
+        "a short path, by Local" "echo:ping"
+        (exchange_at ~sw ~net (Fpath.v short)))
 
-(* Local.connect resolves a path through the directory capability it is
-   part of: a path that leaves a confined directory is refused, as Eio
-   refuses to open one, and so is a socket's name that is a symbolic link,
-   whose target the capability does not vouch for. The server outside
-   accepts nothing. *)
-let test_local_connect_is_confined () =
+(* A socket's name that is a symbolic link is refused, under a short path as
+   under a long one: the link is checked before the connect follows it. The
+   server it leads to accepts nothing. *)
+let test_local_connect_symlink () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
-  let base = Filename.temp_dir "confined" "" in
-  let inside = Filename.concat base "inside" in
-  let outside = Filename.concat base "outside" in
-  Unix.mkdir inside 0o700;
-  Unix.mkdir outside 0o700;
-  let socket = Filename.concat outside "socket" in
-  Unix.symlink socket (Filename.concat inside "link");
+  let socket = Filename.concat (Filename.temp_dir "target" "") "socket" in
   let accepted = ref 0 in
   with_server ~accepted ~sw socket (fun () ->
-      let dir = Eio.Path.open_dir ~sw Eio.Path.(fs / inside) in
-      (match
-         Eio_net_unix.Local.connect ~sw ~net
-           Eio.Path.(dir / "../outside/socket")
-       with
-      | _ -> Alcotest.fail "connected outside the directory"
-      | exception Eio.Io (Eio.Fs.E (Eio.Fs.Permission_denied _), _) -> ());
-      (match Eio_net_unix.Local.connect ~sw ~net Eio.Path.(dir / "link") with
-      | _ -> Alcotest.fail "connected through a symbolic link"
-      | exception Eio.Io (Eio.Fs.E Eio.Fs.Symlink, _) -> ());
-      (match
-         Eio_net_unix.Local.connect ~sw ~net Eio.Path.(fs / inside / "link")
-       with
-      | _ -> Alcotest.fail "connected through a symbolic link from the root"
-      | exception Eio.Io (Eio.Fs.E Eio.Fs.Symlink, _) -> ());
+      List.iter
+        (fun dir ->
+          let link = Filename.concat dir "link" in
+          Unix.symlink socket link;
+          match Eio_net_unix.Local.connect ~sw ~net (Fpath.v link) with
+          | _ -> Alcotest.failf "connected through the symbolic link %s" link
+          | exception Eio.Io (Eio.Fs.E Eio.Fs.Symlink, _) -> ())
+        [ Filename.temp_dir "short" ""; deep 200 ];
       Eio.Fiber.yield ();
       Alcotest.(check int) "the server accepted nothing" 0 !accepted)
+
+(* A path an address holds is connected by that address, so the caller needs
+   only to search the directory that holds the socket, not to read it. *)
+let test_local_connect_search_only () =
+  Eio_main.run @@ fun env ->
+  let net = Eio.Stdenv.net env in
+  Eio.Switch.run @@ fun sw ->
+  let dir = Filename.temp_dir "search" "" in
+  let socket = Filename.concat dir "socket" in
+  with_server ~sw socket (fun () ->
+      Unix.chmod dir 0o100;
+      Fun.protect
+        ~finally:(fun () -> Unix.chmod dir 0o700)
+        (fun () ->
+          Alcotest.(check string)
+            "a socket in a directory searched, not read" "echo:ping"
+            (exchange_at ~sw ~net (Fpath.v socket))))
 
 (* A socket that is not there, under a long path or a short one, is
    Not_found; one nobody listens on is a refused connection, as
@@ -510,7 +510,6 @@ let test_local_connect_is_confined () =
 let test_local_errors () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
   let missing f p =
     match f p with
@@ -518,7 +517,7 @@ let test_local_errors () =
     | exception Eio.Io (Eio.Fs.E (Eio.Fs.Not_found _), _) -> ()
   in
   let connect p = Eio.Net.connect ~sw net (`Unix p) in
-  let local p = Eio_net_unix.Local.connect ~sw ~net Eio.Path.(fs / p) in
+  let local p = Eio_net_unix.Local.connect ~sw ~net (Fpath.v p) in
   missing local (Filename.concat (deep 200) "socket");
   missing local (Filename.concat (deep 200) "absent/socket");
   missing connect (Filename.concat (Filename.temp_dir "short" "") "socket");
@@ -572,8 +571,8 @@ let file_id p =
   let s = Unix.lstat p in
   (s.st_dev, s.st_ino)
 
-let listen ?replace ~sw ~net ~fs ?(perm = 0o600) p =
-  Eio_net_unix.Local.listen ?replace ~sw ~net ~backlog:4 ~perm Eio.Path.(fs / p)
+let listen ?replace ~sw ~net ?(perm = 0o600) p =
+  Eio_net_unix.Local.listen ?replace ~sw ~net ~backlog:4 ~perm (Fpath.v p)
 
 (* Local.listen makes the socket's file with [perm]: the stat taken as it
    returns reads [perm] under a process umask of 0o022, which would leave
@@ -583,7 +582,6 @@ let listen ?replace ~sw ~net ~fs ?(perm = 0o600) p =
 let test_local_listen_perm () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let check perm =
     let dir = Filename.temp_dir "perm" "" in
     let p = Filename.concat dir "s" in
@@ -592,7 +590,7 @@ let test_local_listen_perm () =
       ~finally:(fun () -> ignore (Unix.umask before))
       (fun () ->
         Eio.Switch.run @@ fun sw ->
-        let listening = listen ~sw ~net ~fs ~perm p in
+        let listening = listen ~sw ~net ~perm p in
         let s = Unix.lstat p in
         Alcotest.(check bool) "a socket" true (s.st_kind = Unix.S_SOCK);
         Alcotest.(check int) (Fmt.str "mode %o" perm) perm s.st_perm;
@@ -629,13 +627,12 @@ let test_local_listen_perm () =
 let local_receive ~dir ~connect () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let p = Filename.concat (dir ()) "s" in
   Eio.Switch.run @@ fun sw ->
-  let listening = listen ~sw ~net ~fs p in
+  let listening = listen ~sw ~net p in
   let send message =
     let r, w = Unix.pipe ~cloexec:true () in
-    let flow = connect ~sw ~net ~fs p in
+    let flow = connect ~sw ~net p in
     let fds = [ Eio_unix.Fd.of_unix ~sw ~close_unix:true w ] in
     Eio_unix.Net.send_msg flow ~fds [ Cstruct.of_string message ];
     Eio.Flow.shutdown flow `Send;
@@ -666,7 +663,7 @@ let local_receive ~dir ~connect () =
 let test_local_receive =
   local_receive
     ~dir:(fun () -> Filename.temp_dir "receive" "")
-    ~connect:(fun ~sw ~net ~fs:_ p ->
+    ~connect:(fun ~sw ~net p ->
       (Eio.Net.connect ~sw net (`Unix p)
         :> Eio_unix.Net.stream_socket_ty Eio.Resource.t))
 
@@ -675,8 +672,8 @@ let test_local_receive =
 let test_local_receive_long =
   local_receive
     ~dir:(fun () -> deep 200)
-    ~connect:(fun ~sw ~net ~fs p ->
-      (Eio_net_unix.Local.connect ~sw ~net Eio.Path.(fs / p)
+    ~connect:(fun ~sw ~net p ->
+      (Eio_net_unix.Local.connect ~sw ~net (Fpath.v p)
         :> Eio_unix.Net.stream_socket_ty Eio.Resource.t))
 
 (* A listener reports the path it was given, not the name it was bound by in
@@ -684,10 +681,9 @@ let test_local_receive_long =
 let test_local_listening_addr () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let p = Filename.concat (Filename.temp_dir "addr" "") "s" in
   Eio.Switch.run @@ fun sw ->
-  let listening = listen ~sw ~net ~fs p in
+  let listening = listen ~sw ~net p in
   let addr = Eio.Net.listening_addr listening in
   Alcotest.(check string)
     "the path given" ("unix:" ^ p)
@@ -718,18 +714,16 @@ let address_in_use f =
 let test_local_listen_existing () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let dir = Filename.temp_dir "existing" "" in
   let stale = Filename.concat dir "stale" in
   let fd = Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   Unix.bind fd (Unix.ADDR_UNIX stale);
   Unix.close fd;
   let id = file_id stale in
-  address_in_use (fun () ->
-      Eio.Switch.run (fun sw -> listen ~sw ~net ~fs stale));
+  address_in_use (fun () -> Eio.Switch.run (fun sw -> listen ~sw ~net stale));
   Alcotest.(check bool) "the stale socket kept" true (file_id stale = id);
   Eio.Switch.run (fun sw ->
-      ignore (listen ~replace:true ~sw ~net ~fs stale);
+      ignore (listen ~replace:true ~sw ~net stale);
       Alcotest.(check bool)
         "the stale socket replaced when asked" true
         (match kind_perm stale with Unix.S_SOCK, 0o600 -> true | _ -> false));
@@ -737,14 +731,14 @@ let test_local_listen_existing () =
   Eio.Switch.run (fun sw ->
       with_server ~name:"first" ~sw live (fun () ->
           address_in_use (fun () ->
-              Eio.Switch.run (fun sw -> listen ~sw ~net ~fs live));
+              Eio.Switch.run (fun sw -> listen ~sw ~net live));
           Alcotest.(check string)
             "the first listener keeps its clients" "first:ping"
             (exchange ~sw ~net live)));
   let file = Filename.concat dir "file" in
   Out_channel.with_open_bin file (fun oc -> output_string oc "kept");
   address_in_use (fun () ->
-      Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net ~fs file));
+      Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net file));
   Alcotest.(check string)
     "the file untouched" "kept"
     (In_channel.with_open_bin file In_channel.input_all);
@@ -763,11 +757,10 @@ let test_local_listen_existing () =
 let test_local_listen_active () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
   let p = Filename.concat (Filename.temp_dir "active" "") "s" in
   with_server ~sw p @@ fun () ->
-  (match Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net ~fs p) with
+  (match Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net p) with
   | _ -> Alcotest.fail "replaced a listener that still answers"
   | exception Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.EADDRINUSE, _, _)), _)
     ->
@@ -782,11 +775,10 @@ let test_local_listen_active () =
 let test_local_listen_full_backlog () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
   let p = Filename.concat (Filename.temp_dir "full" "") "s" in
   let l =
-    Eio_net_unix.Local.listen ~sw ~net ~backlog:1 ~perm:0o600 Eio.Path.(fs / p)
+    Eio_net_unix.Local.listen ~sw ~net ~backlog:1 ~perm:0o600 (Fpath.v p)
   in
   let rec fill n =
     let s = Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0 in
@@ -802,7 +794,7 @@ let test_local_listen_full_backlog () =
   let queued = fill 0 in
   Alcotest.(check bool) "the backlog takes some" true (queued > 0);
   let id = file_id p in
-  (match Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net ~fs p) with
+  (match Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net p) with
   | _ -> Alcotest.fail "replaced a listener whose backlog is full"
   | exception Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.EADDRINUSE, _, _)), _)
     ->
@@ -820,7 +812,7 @@ let test_local_listen_full_backlog () =
       Alcotest.(check string)
         "the first listener serves" "first"
         (Eio.Buf_read.parse_exn ~max_size:64 Eio.Buf_read.take_all
-           (Eio_net_unix.Local.connect ~sw ~net Eio.Path.(fs / p))))
+           (Eio_net_unix.Local.connect ~sw ~net (Fpath.v p))))
 
 (* The lock belongs to the listener, not to its name: once somebody removes
    the name, a second Local.listen still cannot claim it while the first
@@ -828,12 +820,11 @@ let test_local_listen_full_backlog () =
 let test_local_listen_lock_outlives_name () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let p = Filename.concat (Filename.temp_dir "locked" "") "s" in
   Eio.Switch.run @@ fun sw ->
-  ignore (listen ~sw ~net ~fs p);
+  ignore (listen ~sw ~net p);
   Unix.unlink p;
-  match Eio.Switch.run (fun sw -> listen ~sw ~net ~fs p) with
+  match Eio.Switch.run (fun sw -> listen ~sw ~net p) with
   | _ -> Alcotest.fail "bound a second listener beside the first one's lock"
   | exception Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.EADDRINUSE, _, _)), _)
     ->
@@ -845,13 +836,12 @@ let test_local_listen_lock_outlives_name () =
 let test_local_listen_symlink () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let dir = Filename.temp_dir "symlink" "" in
   let target = Filename.concat dir "sentinel" in
   let p = Filename.concat dir "socket" in
   Out_channel.with_open_bin target (fun oc -> output_string oc "keep me");
   Unix.symlink target p;
-  (match Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net ~fs p) with
+  (match Eio.Switch.run (fun sw -> listen ~replace:true ~sw ~net p) with
   | _ -> Alcotest.fail "bound over a symbolic link"
   | exception Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.EADDRINUSE, _, _)), _)
     ->
@@ -869,12 +859,11 @@ let test_local_listen_symlink () =
 let test_local_listen_lock_symlink () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let dir = Filename.temp_dir "locklink" "" in
   let target = Filename.concat (Filename.temp_dir "elsewhere" "") "planted" in
   let p = Filename.concat dir "s" in
   Unix.symlink target (p ^ ".lock");
-  (match Eio.Switch.run (fun sw -> listen ~sw ~net ~fs p) with
+  (match Eio.Switch.run (fun sw -> listen ~sw ~net p) with
   | _ -> Alcotest.fail "took a lock through a symbolic link"
   | exception Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.EADDRINUSE, _, _)), _)
     ->
@@ -888,10 +877,9 @@ let test_local_listen_lock_symlink () =
 let test_local_listen_long () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   let long = Filename.concat (deep 200) "socket" in
   Eio.Switch.run (fun sw ->
-      let listening = listen ~sw ~net ~fs long in
+      let listening = listen ~sw ~net long in
       Eio.Fiber.both
         (fun () ->
           let flow, _ = Eio.Net.accept ~sw listening in
@@ -901,11 +889,11 @@ let test_local_listen_long () =
           Alcotest.(check string)
             "served" "long"
             (Eio.Buf_read.parse_exn ~max_size:64 Eio.Buf_read.take_all
-               (Eio_net_unix.Local.connect ~sw ~net Eio.Path.(fs / long)))));
+               (Eio_net_unix.Local.connect ~sw ~net (Fpath.v long)))));
   Alcotest.(check bool) "removed on release" false (Sys.file_exists long);
   let p = Filename.concat (Filename.temp_dir "moved" "") "s" in
   Eio.Switch.run (fun sw ->
-      ignore (listen ~sw ~net ~fs p);
+      ignore (listen ~sw ~net p);
       Unix.unlink p;
       Out_channel.with_open_bin p (fun oc -> output_string oc "another"));
   Alcotest.(check string)
@@ -957,11 +945,10 @@ let with_mono_clock mono f =
 let test_local_connect_full_backlog () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
   let p = Filename.concat (Filename.temp_dir "full" "") "s" in
   let l =
-    Eio_net_unix.Local.listen ~sw ~net ~backlog:1 ~perm:0o600 Eio.Path.(fs / p)
+    Eio_net_unix.Local.listen ~sw ~net ~backlog:1 ~perm:0o600 (Fpath.v p)
   in
   let rec fill n =
     let s = Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0 in
@@ -975,7 +962,7 @@ let test_local_connect_full_backlog () =
         n
   in
   Alcotest.(check bool) "the backlog takes some" true (fill 0 > 0);
-  let connect () = Eio_net_unix.Local.connect ~sw ~net Eio.Path.(fs / p) in
+  let connect () = Eio_net_unix.Local.connect ~sw ~net (Fpath.v p) in
   match Lazy.force system with
   | "Darwin" | "FreeBSD" -> (
       match connect () with
@@ -1040,11 +1027,10 @@ let connect_errno = function
 let test_local_connect_without_waiting () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env in
-  let fs = Eio.Stdenv.fs env in
   Eio.Switch.run @@ fun sw ->
   let p = Filename.concat (Filename.temp_dir "full" "") "s" in
   let _l =
-    Eio_net_unix.Local.listen ~sw ~net ~backlog:1 ~perm:0o600 Eio.Path.(fs / p)
+    Eio_net_unix.Local.listen ~sw ~net ~backlog:1 ~perm:0o600 (Fpath.v p)
   in
   let rec fill n =
     let s = Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0 in
@@ -1064,9 +1050,7 @@ let test_local_connect_without_waiting () =
     Eio.Fiber.first
       (fun () ->
         with_mono_clock mono @@ fun () ->
-        match
-          Eio_net_unix.Local.connect ~wait:false ~sw ~net Eio.Path.(fs / p)
-        with
+        match Eio_net_unix.Local.connect ~wait:false ~sw ~net (Fpath.v p) with
         | _ -> `Connected
         | exception (Eio.Io _ as e) -> `Refused (connect_errno e))
       (fun () ->
@@ -1118,8 +1102,11 @@ let suite =
         (local test_local_connect);
       Alcotest.test_case "a local socket that is missing or refusing" `Quick
         (local test_local_errors);
-      Alcotest.test_case "a local connect confined to its directory" `Quick
-        (local test_local_connect_is_confined);
+      Alcotest.test_case "a local connect refuses a symbolic link" `Quick
+        (local test_local_connect_symlink);
+      Alcotest.test_case "a local connect to a directory searched, not read"
+        `Quick
+        (local test_local_connect_search_only);
       Alcotest.test_case "a local connect to a full backlog" `Quick
         (local test_local_connect_full_backlog);
       Alcotest.test_case "a local connect that does not wait" `Quick
