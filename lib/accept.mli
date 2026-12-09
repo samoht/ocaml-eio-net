@@ -78,6 +78,20 @@ val reading_flow :
     that reads [flow] itself, as a TLS handshake reads its records off the
     socket. Closing it closes [flow]. *)
 
+val waiting : (unit -> 'a) -> 'a
+(** [waiting f] is [f ()], called by a handler {!run} serves while its
+    connection waits for what it answers, as a long poll waits for the next
+    reading or an event stream for its next event, its head {!complete}.
+    Meanwhile the connection is not counted among the [max_connections] {!run}
+    serves: the loop serves another connection in its place, and pressure never
+    sheds it, so a waiting connection holds its descriptor, its fiber and what
+    [f] holds, and descriptors bound how many wait. Once [f] returns the
+    connection is counted again as an accepted one is: when [max_connections]
+    are served it sheds the loop's least progressed incomplete head, if one is
+    held, and waits for an end. If [f] raises, the connection is not counted to
+    its end. Outside a handler {!run} calls, and within another [waiting], it is
+    [f ()]. *)
+
 type pool
 (** The type for a set of loops that share their descriptors: when an accept of
     one finds none left, it sheds among the connections of them all. *)
@@ -107,12 +121,13 @@ val run :
 
     [run] serves at most [max_connections] connections, and one more accepted
     connection waits unserved, so it holds at most [max_connections + 1]
-    descriptors. Each connection holds one descriptor, one fiber and what
-    [handler] holds. When [max_connections] connections are served and another
-    peer connects, [run] accepts it, sheds the served connection whose head is
-    incomplete and has made the least progress (the older of two that made the
-    same), and serves the new one once a connection has ended. With no
-    incomplete head among them, it waits for a connection to end.
+    descriptors, besides those {!waiting}. Each connection holds one descriptor,
+    one fiber and what [handler] holds. When [max_connections] connections are
+    served and another peer connects, [run] accepts it, sheds the served
+    connection whose head is incomplete and has made the least progress (the
+    older of two that made the same), and serves the new one once a connection
+    has ended. With no incomplete head among them, it waits for a connection to
+    end.
 
     [classify] (defaults to {!val-classify}) reads the {!Eio.Io} exception of
     each failed accept. An accept it reads as [`Aborted] is followed by the
