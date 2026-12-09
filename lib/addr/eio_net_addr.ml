@@ -22,3 +22,24 @@ let equal_sockaddr a b =
 let of_sockaddr = function
   | `Tcp (a, port) | `Udp (a, port) -> Some (ipaddr a, port)
   | `Unix _ -> None
+
+let string_of_datagram : Eio.Net.Sockaddr.datagram -> string = function
+  | `Udp (ip, port) ->
+      let b = Bytes.create 3 in
+      Bytes.set b 0 'u';
+      Bytes.set_uint16_be b 1 port;
+      Bytes.to_string b ^ (ip :> string)
+  | `Unix path -> "x" ^ path
+
+let datagram_of_string s : Eio.Net.Sockaddr.datagram option =
+  let n = String.length s in
+  if n = 0 then None
+  else
+    match s.[0] with
+    | 'u' when n = 3 + 4 || n = 3 + 16 ->
+        Some
+          (`Udp
+             ( Eio.Net.Ipaddr.of_raw (String.sub s 3 (n - 3)),
+               String.get_uint16_be s 1 ))
+    | 'x' -> Some (`Unix (String.sub s 1 (n - 1)))
+    | _ -> None

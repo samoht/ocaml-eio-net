@@ -26,3 +26,13 @@ val of_sockaddr : [< Eio.Net.Sockaddr.t ] -> (Ipaddr.t * int) option
 (** [of_sockaddr addr] is the address and port [addr] names, or [None] for a
     Unix socket, which names neither. It takes stream and datagram addresses
     alike. *)
+
+val string_of_datagram : Eio.Net.Sockaddr.datagram -> string
+(** [string_of_datagram a] is [a] as a string: ['u'], the port as two bytes
+    big-endian and the octets of the IP address, or ['x'] and the path of a Unix
+    socket. Two addresses give the same string iff {!equal_sockaddr} holds, so
+    it keys a table of peers. *)
+
+val datagram_of_string : string -> Eio.Net.Sockaddr.datagram option
+(** [datagram_of_string s] is the address {!val-string_of_datagram} gave [s], or
+    [None] if no address gives [s]. *)
