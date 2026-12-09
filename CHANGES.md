@@ -1,5 +1,13 @@
 ## Unreleased
 
+### Breaking
+
+- `Eio_net_unix.Local.connect` and `Local.listen` take an `Fpath.t` in place of an Eio path. `connect` takes the platform its flow keeps (`Generic` or `Unix`), and `connect_now` replaces `~wait:false`. `listen` drops `~net` and `?replace`: it always replaces a socket nobody listens on. `max_path_length` is `max_length`, and `receive` takes `~max` (#28)
+
+### Changed
+
+- `Eio_net_unix.Local.listen` listens at the sibling `path.bind` before rename(2) gives it `path`, so a peer that connects as soon as `path` appears reaches a listener. The bind runs under a umask of `lnot perm`, which a file another thread creates meanwhile also takes (#28)
+
 ### Added
 
 - `Eio_net_addr.string_of_datagram` and `datagram_of_string` give a datagram address a byte form that two equal addresses share, to key a table of peers (#22)
@@ -8,6 +16,8 @@
 - `Eio_net.Progress.restart` makes a transfer's next move start its window, so a response read after local work is timed from its first byte (#25)
 - `Eio_net_unix.unix_error` reads the errno, operation and argument a raw `Unix.Unix_error` or an Eio error keeps, so a caller can tell one kernel error from another (#26)
 - `Eio_net_chaos.Listener.lagging` ends a cancelled accept late, as eio_linux does, so a test meets the race between a server's stop and its accept loop that eio_posix and the mock backend hide (#27)
+- `Eio_net_unix.Local.bind_datagram` binds a datagram socket at its path under the name claim `listen` takes, so a receiver can answer the source address it reads, and `Local.claim` names that claim's lock file so a successor can await its release (#28)
+- `Eio_net_unix.Local.max_backlog` asks listen(2) for the host's most, and `Local.read` and `Local.write` use a received descriptor without leaving it non-blocking (#28)
 
 ## 0.2.1 (23/11/2026)
 

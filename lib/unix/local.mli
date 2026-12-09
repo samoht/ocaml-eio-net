@@ -1,128 +1,146 @@
-(** Unix-domain stream sockets.
+(** Unix-domain sockets. *)
 
-    A socket is reached through a capability: {!connect} and {!listen} through
-    the directory the {!Eio.Path.t} they are handed is part of, whose descriptor
-    resolves the socket's name, so a path of any length works and a confined
-    directory confines it. A file they reach, a socket or {!listen}'s lock, is
-    reached from that directory; no function here changes the working directory
-    of the process or its umask. *)
+val max_length : int
+(** [max_length] is the longest path, in bytes, a Unix-domain socket address
+    holds: the size of [sun_path] less its terminating NUL, 103 on macOS and 107
+    on Linux. {!connect}, {!listen} and {!bind_datagram} reach a longer path
+    through its directory, whose base name alone must fit; a program that binds
+    or connects by the address alone is refused a longer path with
+    [ENAMETOOLONG]. *)
 
-val max_path_length : int
-(** [max_path_length] is the longest path, in bytes, a Unix-domain socket
-    address holds: the size of [sun_path] less its terminating NUL, 103 on macOS
-    and 107 on Linux. [Eio.Net.connect ~sw net (`Unix path)] refuses a longer
-    path with [ENAMETOOLONG]; {!connect} and {!listen} reach one through its
-    directory. *)
+(** The platform capability retained by a connection. A Unix connection requires
+    a Unix network and supports passing descriptors. *)
+type _ platform =
+  | Generic : [ `Generic ] platform
+  | Unix : [ `Generic | `Unix ] platform
 
 val connect :
-  ?wait:bool ->
+  'tag platform ->
   sw:Eio.Switch.t ->
-  net:[> [ `Generic | `Unix ] Eio.Net.ty ] Eio.Resource.t ->
-  _ Eio.Path.t ->
-  [ `Unix_fd | Eio_unix.Net.stream_socket_ty ] Eio.Resource.t
-(** [connect ~wait ~sw ~net path] connects to the Unix-domain stream socket at
-    [path], whatever its length. The directory that holds it is opened through
-    [path]'s own capability, which refuses a path that leaves a confined
-    directory as {!Eio.Path.open_in} does, and the socket is reached by its base
-    name from that directory, as Git's unix-socket.c reaches it by changing into
-    it: on macOS that directory is made the working directory of the connecting
-    thread alone ([pthread_fchdir_np]), on FreeBSD the connection is made with
-    [connectat(2)], and on Linux through the short link
-    [/proc/self/fd/<dir>/<name>]. [net] is the host's network, whose authority a
-    socket of the host needs: an in-memory network does not have the type.
+  net:'tag Eio.Net.ty Eio.Resource.t ->
+  Fpath.t ->
+  'tag Eio.Net.stream_socket_ty Eio.Resource.t
+(** [connect platform ~sw ~net path] connects to the Unix-domain stream socket
+    at [path], whatever its length. A path that a socket address holds is
+    connected through [net]. A longer one is reached from its directory, opened
+    for the purpose, as Git's unix-socket.c reaches it by changing into that
+    directory: on macOS that directory is made the working directory of the
+    connecting thread alone ([pthread_fchdir_np]), on FreeBSD the connection is
+    made with [connectat(2)], and on Linux through the short link
+    [/proc/self/fd/<dir>/<name>]. The working directory of the process is never
+    changed, and the base name must fit an address. [platform] retains the
+    requested capability in the flow, including descriptor passing for
+    {!constructor-Unix}. Either way a failure is the {!Eio.Io} error
+    {!Eio.Net.connect} raises: a missing socket or directory is
+    [Eio.Fs.Not_found], a socket nobody listens on
+    [Eio.Net.Connection_failure (Refused _)]. *)
 
-    A base name that is a symbolic link is refused with [Eio.Fs.Symlink], as
-    {!Eio.Path.open_in} [~follow:false] refuses one, since its target is not
-    under the directory's authority. It is checked before the connect, which
-    follows a link, so one who can write the directory can swap a link in
-    between and have this process connect, with its own credentials, to a socket
-    outside the directory. macOS gives no descriptor of a socket's file to
-    connect through, and the window is left open on every system: [connect] is
-    for a directory no untrusted user writes. The base name must fit an address:
-    {!max_path_length} bytes on macOS and FreeBSD, and on Linux
-    {!max_path_length} less the length of the [/proc/self/fd/<dir>/] prefix; a
-    longer one is refused with [ENAMETOOLONG]. On a Linux system with no [/proc]
-    mounted, the link does not resolve and the connect fails as a missing socket
-    does, with [Eio.Fs.Not_found]. Other systems refuse with [ENOSYS]. A failure
-    is the {!Eio.Io} error {!Eio.Net.connect} raises: a missing socket or
-    directory is [Eio.Fs.Not_found], a socket nobody listens on
-    [Eio.Net.Connection_failure (Refused _)]. The connection keeps the Unix
-    platform's type, so that it passes descriptors ({!Eio_unix.Net.send_msg}).
+val connect_now :
+  sw:Eio.Switch.t -> Fpath.t -> Eio_unix.Net.stream_socket_ty Eio.Resource.t
+(** [connect_now ~sw path] attempts one nonblocking connection to the native
+    Unix-domain stream socket at [path]. It returns an owned Unix flow only when
+    the connection completes immediately, and otherwise raises an {!Eio.Io}
+    error retaining the native errno. In particular a full backlog reports the
+    platform's refusal (EAGAIN on Linux), without waiting for space, polling or
+    reading a clock. Missing and stale endpoints keep their ENOENT and
+    ECONNREFUSED errors.
 
-    While the listener's backlog is full, a connect on Linux waits for room,
-    trying again after a pause of at most 0.1 seconds, and a cancellation, such
-    as one from {!Eio.Time.with_timeout}, ends the wait. With [wait] [false]
-    (defaults to [true]) it does not wait: it raises the error connect(2)
-    answers at once, [EAGAIN], unclassified. macOS and FreeBSD refuse it at once
-    with [Eio.Net.Connection_failure (Refused _)], as connect(2) refuses it
-    there.
+    Like {!listen}, this is a native filesystem operation over [Fpath.t],
+    independent of an {!Eio.Net.t} provider. It does not accept a confined Eio
+    path. A path that a socket address holds is connected by that address and no
+    directory is opened, so a caller that may search the socket's directory but
+    not read it is connected. A longer one uses the same directory-relative
+    addressing as {!connect}. [sw] owns the successful flow. *)
 
-    @raise Invalid_argument
-      if [path] names no file ([""], ["/"], or a base name of ["."] or [".."])
-      or if its directory has no descriptor of the host, such as a directory of
-      a mock file system. *)
+val max_backlog : int
+(** [max_backlog] is the backlog that asks {!listen} for the host's most:
+    listen(2) on Linux and on the BSDs, macOS among them, caps a larger backlog
+    at the kernel's [somaxconn], read when it listens, rather than refusing it.
+*)
 
 val listen :
-  ?replace:bool ->
   sw:Eio.Switch.t ->
-  net:[> [ `Generic | `Unix ] Eio.Net.ty ] Eio.Resource.t ->
   backlog:int ->
   perm:int ->
-  _ Eio.Path.t ->
-  [ `Unix_fd | Eio_unix.Net.listening_socket_ty ] Eio.Resource.t
-(** [listen ~replace ~sw ~net ~backlog ~perm path] is a stream socket listening
-    at [path], whatever its length, whose file has the permission bits [perm]
-    from the moment a peer can reach it. The directory that holds [path] is
-    opened through [path]'s own capability, as for {!connect}, and [net] is the
-    host's network. The socket is bound and given its mode in a directory of its
-    own, made in that one and that no other user can enter, and it listens
-    before it is linked to [path]'s base name; the process's umask is neither
-    read nor changed. On Linux the bind goes through [/proc], as {!connect}
-    does, and other systems refuse it with [ENOSYS], as they refuse {!connect}.
+  Fpath.t ->
+  Eio_unix.Net.listening_socket_ty Eio.Resource.t
+(** [listen ~sw ~backlog ~perm path] is a stream socket listening at [path],
+    whose file bind(2) makes with the permission bits [perm] and no other, so
+    that no peer the mode refuses ever reaches it. The socket is bound at the
+    sibling [path.bind] and listens there before rename(2) gives it [path], so
+    [path] never names a socket that refuses a connection for want of its
+    listen: a peer that connects as soon as [path] appears reaches a listener,
+    or meets a full backlog. The process's umask is [lnot perm] for the duration
+    of the bind alone, and calls are serialised; a file another thread creates
+    in that interval takes that mask. A socket already at [path] is replaced
+    only when an immediate connection finds that nobody is listening. A listener
+    that answers, whose backlog is full, or whose state cannot be established
+    keeps its name and makes the bind fail; any other file there, including a
+    symbolic link, is kept too. Each listener holds an exclusive [flock(2)] on
+    the regular sibling file [path.lock] from before that check until after its
+    release cleanup. The lock file is created if needed and retained, and a
+    symbolic link is never followed. Releasing [sw] closes the socket and
+    removes [path] while it is still that socket's file. A path longer than
+    {!max_length} is bound, and checked for a live socket, from its directory,
+    opened for the purpose, as {!connect} reaches one: on macOS that directory
+    is made the working directory of the binding thread alone, on FreeBSD the
+    socket is bound with [bindat(2)], and on Linux, which has neither, by a
+    child forked for the bind, which changes to the directory and binds the
+    socket it shares. The working directory of the process is never changed. A
+    failure is an {!Eio.Io} error, made by {!Eio_unix.Err.v}: a base name whose
+    [path.bind] is longer than {!max_length} is [ENAMETOOLONG], and a file or
+    listener in the way, at [path] or a file other than a socket at [path.bind],
+    [EADDRINUSE], unclassified. Its connections keep the Unix platform's type,
+    so that they pass descriptors ({!receive}). *)
 
-    The listener claims [path] with an exclusive [flock(2)] on the regular file
-    [path.lock] beside it, made with mode [0o600] if missing and left in place,
-    and opened without following a symbolic link. It takes the lock before it
-    examines [path] and holds it until its release has removed [path] and closed
-    the socket, so a second [listen] of [path] fails while the first lives, even
-    once [path] itself is gone.
+val claim : Fpath.t -> Fpath.t
+(** [claim path] is the regular sibling file [path.lock] on which {!listen} and
+    {!bind_datagram} hold the exclusive [flock(2)] that claims the socket name
+    [path]. The lock is held for as long as the claim lives, whether or not
+    [path] itself still exists, so a successor that awaits the claim's release
+    awaits the end of the holder's claim. *)
 
-    A file already at [path] is kept and the listen fails with [EADDRINUSE],
-    unclassified, as bind(2) fails. When [replace] is [true] (defaults to
-    [false]) a socket there is removed and replaced if nobody listens on it: an
-    immediate connect is refused. A listener that answers, or whose backlog is
-    full on Linux, keeps the socket, and so does one whose state the connect
-    does not establish; macOS and FreeBSD refuse a connect to a full backlog as
-    they refuse one nobody listens on, so there a listener whose backlog is full
-    and that did not claim [path] through [listen] is taken for gone. A file of
-    any other kind, a symbolic link included, is always kept. Releasing [sw]
-    closes the socket and removes [path] while it is still that socket's file.
-    Each is checked before the name is removed, so one who can write the
-    directory can swap another file in between, which is then removed in its
-    place. unlinkat(2) acts on the name and follows no link, so that is only a
-    name the writer could itself remove: no file outside the directory is
-    reached. A failure is an {!Eio.Io} error, made by {!Eio_unix.Err.v}: a file
-    in the way, a lock another listener holds and a [path.lock] that is not a
-    regular file are [EADDRINUSE].
-
-    {!Eio.Net.listening_addr} is [`Unix p], with [p] the native path of [path]
-    ({!Eio.Path.native}), which may be longer than {!max_path_length}. The
-    kernel knows the socket only by the name it was bound at in its private
-    directory, so that name, which reaches nothing, is what a client's
-    getpeername(2) reports. Its connections keep the Unix platform's type, so
-    that they pass descriptors ({!receive}).
-
-    @raise Invalid_argument as {!connect} does. *)
+val bind_datagram : sw:Eio.Switch.t -> perm:int -> Fpath.t -> Unix.file_descr
+(** [bind_datagram ~sw ~perm path] is a Unix-domain datagram socket bound at
+    [path], its name claimed as {!listen} claims a listening socket's: the file
+    bind(2) makes carries the permission bits [perm] and no other, an existing
+    socket is replaced only when a peer would find nobody behind it, and any
+    other file there, including a symbolic link, keeps its name and makes the
+    bind fail. It is bound at [path] itself, not renamed there as {!listen}
+    binds, so its address, which getsockname(2) and a receiver's recvfrom(2)
+    report, is [path]. The exclusive [flock(2)] on the regular sibling file
+    [path.lock] is held from before that check until after the release cleanup,
+    which removes [path] while it is still that socket's file; a claimant that
+    removes the entry itself, once connected, keeps the claim. The descriptor is
+    the caller's: wrap it in the blocking mode it needs and attach it to [sw],
+    which owns the claim and closes it with the socket. A path longer than
+    {!max_length} is bound from its directory as {!listen} binds it. A failure
+    is an {!Eio.Io} error, made by {!Eio_unix.Err.v}: a base name longer than
+    {!max_length} is [ENAMETOOLONG] and a file in the way [EADDRINUSE]. *)
 
 val receive :
   sw:Eio.Switch.t ->
   max_fds:int ->
-  max_length:int ->
+  max:int ->
   [> `Platform of [> `Unix ] | `Socket | `Stream ] Eio.Resource.t ->
   (string * Eio_unix.Fd.t list, [ `Too_long ]) result
-(** [receive ~sw ~max_fds ~max_length flow] is the message its peer wrote on
-    [flow] up to its end of sending, and the descriptors sent with it, at most
-    [max_fds] of them, attached to [sw]; the system closes any more. A peer that
-    writes more than [max_length] bytes is [Error `Too_long], read no further,
-    and the descriptors it sent are closed. A failure of the socket is the
-    {!Eio.Io} error its read raises. *)
+(** [receive ~sw ~max_fds ~max flow] is the message its peer wrote on [flow] up
+    to its end of sending, and the descriptors sent with it, at most [max_fds]
+    of them, attached to [sw]; the system closes any more. A peer that writes
+    more than [max] bytes is [Error `Too_long], read no further, and the
+    descriptors it sent are closed. A failure of the socket is the {!Eio.Io}
+    error its read raises. *)
+
+val write : Eio_unix.Fd.t -> string -> unit
+(** [write fd s] writes [s] whole on [fd], a descriptor {!receive} gave, a
+    pipe's end among them, and leaves the flags of its open file description as
+    they were: the Eio flow that writes it may make it nonblocking, which every
+    process sharing the description, the one that inherits it next among them,
+    would find. A failure is the {!Eio.Io} error the write raises. *)
+
+val read : Eio_unix.Fd.t -> Cstruct.t -> int
+(** [read fd buf] reads into [buf] what [fd] holds, a descriptor {!receive}
+    gave, a pipe's end among them, waiting for a byte when it holds none, and is
+    the number of bytes read, [0] at its end of file. It leaves the flags of the
+    open file description as they were, as {!write} does. A failure is the
+    {!Eio.Io} error the read raises. *)
