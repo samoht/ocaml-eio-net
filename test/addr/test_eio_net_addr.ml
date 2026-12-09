@@ -69,6 +69,32 @@ let test_equal_datagram_sockaddr () =
     (Eio_net_addr.tcp a 9000 :> Eio.Net.Sockaddr.t)
     (Eio_net_addr.udp a 9000 :> Eio.Net.Sockaddr.t)
 
+(* A datagram address as a string: its bytes, and back. *)
+let test_datagram_string () =
+  let a = Eio_net_addr.udp (Ipaddr.of_string_exn "192.0.2.7") 53 in
+  Alcotest.(check string)
+    "the bytes" "u\x00\x35\xc0\x00\x02\x07"
+    (Eio_net_addr.string_of_datagram a);
+  let back a =
+    match
+      Eio_net_addr.datagram_of_string (Eio_net_addr.string_of_datagram a)
+    with
+    | Some b -> Eio_net_addr.equal_sockaddr a b
+    | None -> false
+  in
+  Alcotest.(check bool) "IPv4 back" true (back a);
+  Alcotest.(check bool)
+    "IPv6 back" true
+    (back (Eio_net_addr.udp (Ipaddr.of_string_exn "2001:db8::1") 443));
+  Alcotest.(check bool) "a Unix path back" true (back (`Unix "/tmp/q.sock"));
+  List.iter
+    (fun s ->
+      Alcotest.(check bool)
+        (Fmt.str "%S is no address" s)
+        true
+        (Eio_net_addr.datagram_of_string s = None))
+    [ ""; "u"; "u\x00\x35\x01"; "z" ]
+
 let suite =
   ( "eio_net_addr",
     [
@@ -77,4 +103,6 @@ let suite =
       Alcotest.test_case "sockaddr" `Quick test_sockaddr;
       Alcotest.test_case "stream equality" `Quick test_equal_stream_sockaddr;
       Alcotest.test_case "datagram equality" `Quick test_equal_datagram_sockaddr;
+      Alcotest.test_case "a datagram address as a string" `Quick
+        test_datagram_string;
     ] )
