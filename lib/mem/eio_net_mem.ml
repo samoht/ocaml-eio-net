@@ -601,6 +601,7 @@ module Datagram_socket = struct
     mutable recv_shut : bool;
     mutable release : Eio.Switch.hook;
     hold : Ports.hold option;
+    reuse_port : bool;
     opts : Sockopt.t;
   }
 
@@ -654,7 +655,7 @@ module Datagram_socket = struct
     | Some port -> port
     | None -> bind_fail Address_in_use
 
-  let v hub ~reuse addr =
+  let v hub ~reuse ~reuse_port addr =
     (match addr with
     | `Udp (ip, _) -> check_local ~os:hub.os ~fail:bind_fail ip
     | `Unix path -> check_path ~os:hub.os ~bind:true path
@@ -670,10 +671,18 @@ module Datagram_socket = struct
       | `Unix "" -> `Unix (Files.autobind hub.files)
       | (`Udp _ | `Unix _) as addr -> addr
     in
+    (* A UDP socket with [reuse_port] joins the sockets bound at its address
+       if every one of them has it too, as Linux forms a reuseport group. *)
+    let joins =
+      match (addr, Hashtbl.find_all hub.sockets addr) with
+      | `Udp _, (_ :: _ as group) ->
+          reuse_port && List.for_all (fun s -> s.reuse_port) group
+      | _ -> false
+    in
     let in_use =
       match addr with
       | `Unix path -> not (Files.bind hub.files path Files.Datagram)
-      | `Udp a -> Ports.in_use hub.ports ~reuse a
+      | `Udp a -> (not joins) && Ports.in_use hub.ports ~reuse a
     in
     (match addr with
     | `Udp a when Ports.denied hub.ports ~reuse a ->
@@ -702,6 +711,7 @@ module Datagram_socket = struct
         recv_shut = false;
         release = Eio.Switch.null_hook;
         hold;
+        reuse_port;
         opts = Sockopt.datagram ~os:hub.os addr;
       }
     in
@@ -710,14 +720,25 @@ module Datagram_socket = struct
     Hashtbl.add hub.sockets addr t;
     t
 
-  (* The socket a datagram sent to [addr] reaches ([reaching]): of those
-     sharing an address, the last bound, or the first under Windows. *)
-  let find hub (addr : Eio.Net.Sockaddr.datagram) =
+  (* The member of a reuseport group, in bind order, that a datagram from
+     [src] reaches: the one whose index is the source port modulo the group's
+     size, as a kernel spreads the group by a hash of the source. *)
+  let member ~src group =
+    let port = match src with `Udp (_, p) -> p | `Unix _ -> 0 in
+    List.nth group (port mod List.length group)
+
+  (* The socket a datagram from [src] sent to [addr] reaches ([reaching]): of
+     those sharing an address, the member of a reuseport group {!member}
+     picks, or else the last bound, or the first under Windows. *)
+  let find hub ~src (addr : Eio.Net.Sockaddr.datagram) =
     Mutex.protect hub.mutex @@ fun () ->
     let at a =
-      match Ports.os hub.ports with
-      | Windows -> List.nth_opt (List.rev (Hashtbl.find_all hub.sockets a)) 0
-      | Linux | Macos -> Hashtbl.find_opt hub.sockets a
+      match (Ports.os hub.ports, Hashtbl.find_all hub.sockets a) with
+      | Windows, all -> List.nth_opt (List.rev all) 0
+      | (Linux | Macos), (latest :: _ as all) when latest.reuse_port ->
+          Some
+            (member ~src (List.rev (List.filter (fun s -> s.reuse_port) all)))
+      | (Linux | Macos), all -> List.nth_opt all 0
     in
     match addr with
     | `Udp (ip, port) ->
@@ -1000,7 +1021,7 @@ module Datagram_socket = struct
           | `Unix path -> Files.find t.hub.files ~stream:false path
           | `Udp _ -> None
         in
-        match (file, find t.hub dst) with
+        match (file, find t.hub ~src:t.addr dst) with
         | Some (Files.Listener | Client), _ -> fail Wrong_socket_type
         | Some Stale, _ -> refused ()
         | None, None -> (
@@ -1592,15 +1613,18 @@ module Network = struct
   let datagram_handler = Eio.Net.Pi.datagram_socket (module Datagram_socket)
 
   let datagram_socket t ~reuse_addr ~reuse_port ~sw addr =
-    if reuse_port then
+    (* Windows has no SO_REUSEPORT. *)
+    if reuse_port && t.os = Windows then
       invalid_arg
-        "Eio.Net.datagram_socket: reuse_port is true, which Eio_net_mem does \
-         not support";
+        "Eio.Net.datagram_socket: reuse_port is true, which Windows does not \
+         support";
     (* Windows has no Unix-domain datagram sockets. *)
     (match addr with
     | `Unix _ when t.os = Windows -> fail Address_family
     | _ -> ());
-    let datagram = Datagram_socket.v t.datagrams ~reuse:reuse_addr addr in
+    let datagram =
+      Datagram_socket.v t.datagrams ~reuse:reuse_addr ~reuse_port addr
+    in
     let socket = Eio.Resource.T (datagram, datagram_handler) in
     datagram.release <-
       Eio.Switch.on_release_cancellable sw (fun () -> Eio.Resource.close socket);
