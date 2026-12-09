@@ -1071,6 +1071,85 @@ let test_local_connect_without_waiting () =
   | `Connected -> Alcotest.fail "connected past a full backlog"
   | `Waited -> Alcotest.fail "waited for room"
 
+(* A listener's name stands only once it listens: a peer that connects the
+   moment the name appears, as a crowd of waiters woken by its directory's
+   change does, is never refused. A listener bound at its name before it
+   listens is refused in that window (ECONNREFUSED), which a watcher polling
+   from another domain meets over a few hundred binds. Each listener stays up
+   until the watcher has connected to it, so every cycle is probed however the
+   two domains are scheduled. A connection that a closing listener refuses is
+   not one: the watcher reads the cycle's phase before it looks and after it
+   connects, and counts a refusal only when both fall between the cycle's
+   start and the end of its listening, before its release begins. *)
+let test_local_listen_stands_listening () =
+  Eio_main.run @@ fun env ->
+  let net = Eio.Stdenv.net env in
+  let p = Filename.concat (Filename.temp_dir "stands" "") "s" in
+  let cycles = 300 in
+  let stop = Atomic.make false and refused = Atomic.make 0 in
+  let reached = Atomic.make 0 in
+  (* 4 * cycle while it binds and listens, + 1 once it listens, + 2 once its
+     release may begin. *)
+  let phase = Atomic.make 0 in
+  (* The cycle whose listener waits for the watcher, and the resolver that
+     releases it. *)
+  let waiting = Atomic.make None in
+  let counted before after = before / 4 = after / 4 && after mod 4 <= 1 in
+  let release cycle ~connected =
+    match Atomic.get waiting with
+    | Some (c, r) when c = cycle ->
+        if Eio.Promise.try_resolve r () && connected then Atomic.incr reached
+    | _ -> ()
+  in
+  (* One connection per cycle, so that no backlog fills. *)
+  let watch () =
+    let last = ref 0 in
+    while not (Atomic.get stop) do
+      let before = Atomic.get phase in
+      let cycle = before / 4 in
+      if cycle <> !last then
+        match Unix.lstat p with
+        | exception Unix.Unix_error _ -> ()
+        | _ -> (
+            let fd =
+              Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0
+            in
+            Unix.set_nonblock fd;
+            match Unix.connect fd (Unix.ADDR_UNIX p) with
+            | () ->
+                last := cycle;
+                Unix.close fd;
+                release cycle ~connected:true
+            | exception Unix.Unix_error (Unix.ECONNREFUSED, _, _) ->
+                last := cycle;
+                if counted before (Atomic.get phase) then Atomic.incr refused;
+                Unix.close fd;
+                release cycle ~connected:false
+            | exception Unix.Unix_error _ -> Unix.close fd)
+    done
+  in
+  let watcher = Domain.spawn watch in
+  Fun.protect
+    ~finally:(fun () ->
+      Atomic.set stop true;
+      Domain.join watcher)
+    (fun () ->
+      for i = 1 to cycles do
+        let watched, r = Eio.Promise.create () in
+        Atomic.set waiting (Some (i, r));
+        Atomic.set phase (4 * i);
+        Eio.Switch.run @@ fun sw ->
+        ignore
+          (Eio_net_unix.Local.listen ~sw ~net ~backlog:4096 ~perm:0o600
+             (Fpath.v p));
+        Atomic.set phase ((4 * i) + 1);
+        Eio.Promise.await watched;
+        Atomic.set phase ((4 * i) + 2)
+      done);
+  Alcotest.(check int)
+    "the watcher reached every listener" cycles (Atomic.get reached);
+  Alcotest.(check int) "no connection refused" 0 (Atomic.get refused)
+
 let suite =
   ( "eio_net_unix",
     [
@@ -1096,6 +1175,8 @@ let suite =
         (local test_local_listen_lock_symlink);
       Alcotest.test_case "a local listener at a long path, and released" `Quick
         (local test_local_listen_long);
+      Alcotest.test_case "a local listener's name stands once listening" `Quick
+        (local test_local_listen_stands_listening);
       Alcotest.test_case "the longest path an address holds" `Quick
         (local test_local_max_path_length);
       Alcotest.test_case "a local socket by a path of any length" `Quick
