@@ -1,3 +1,22 @@
+## Unreleased
+
+### Breaking
+
+- `Eio_net_unix.Local.connect` and `Local.listen` take an `Fpath.t` rather than an Eio path. `Local.connect` takes the platform whose capabilities the flow keeps (`Generic` or `Unix`), and connects a path a socket address holds by that address, so a directory the caller may search but not read is no obstacle. `Local.listen` always replaces a socket nobody listens on, and needs no network. `Local.max_path_length` is `Local.max_length`, and `Local.receive` takes `~max` for `~max_length` (#20)
+- `Eio_net_unix.Local.listen` binds the socket at the sibling `path.bind` and listens there before rename(2) gives it `path`, under a umask of `lnot perm` for the bind alone. A peer that connects as soon as `path` appears reaches a listener (#20)
+
+### Added
+
+- `Eio_net_unix.Local.connect_now` makes one immediate connect and reports the native errno, a full backlog's `EAGAIN` included (#20)
+- `Eio_net_unix.Local.claim` names the lock file whose `flock(2)` claims a socket name, and `Local.bind_datagram` claims a datagram socket's name the same way and binds it at the path itself, so a receiver can answer the source address it reads (#20)
+- `Eio_net_unix.Local.max_backlog`, the backlog that asks listen(2) for the host's most, and `Local.write` and `Local.read`, which use a received descriptor and leave its open file description's flags as they were (#20)
+- `Eio_net_unix.unix_error` reads the kernel error, operation and argument an exception keeps (#20)
+- `Eio_net.Accept.waiting` runs a handler's wait, a long poll's say, with its connection not counted among the loop's `max_connections` (#20)
+- `Eio_net.Progress.restart` makes a transfer's next move start its window (#20)
+- `Eio_net_addr.string_of_datagram` and `datagram_of_string` give a datagram address a byte form that keys a table of peers (#20)
+- `Eio_net_mem` shares an address among UDP sockets that all have `reuse_port`, handing each datagram to the member its source port picks (#20)
+- `Eio_net_chaos.Listener.lagging` ends a cancelled accept late, as eio_linux does (#20)
+
 ## 0.2.1 (23/11/2026)
 
 ### Fixed
