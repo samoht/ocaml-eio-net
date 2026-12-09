@@ -5,6 +5,7 @@
 - `Eio_net_addr.string_of_datagram` and `datagram_of_string` give a datagram address a byte form that two equal addresses share, to key a table of peers (#22)
 - `Eio_net_mem` shares an address among UDP sockets that all set `reuse_port`, handing each datagram to the member its source port picks, so a test can run a server over several sockets of one address (#23)
 - `Eio_net.Accept.waiting` runs a handler's wait, a long poll's say, with its connection not counted among the loop's `max_connections`, so connections that wait do not stop it serving others (#24)
+- `Eio_net.Progress.restart` makes a transfer's next move start its window, so a response read after local work is timed from its first byte (#25)
 
 ## 0.2.1 (23/11/2026)
 

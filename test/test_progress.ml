@@ -96,6 +96,25 @@ let test_first_move n () =
   in
   Alcotest.(check int) "the first move went through" (100 * n) moved
 
+(* A window restarted forgets what it moved and the time until its next
+   move: a transfer that moved half a window's worth, then waits two windows
+   for local work, goes on at its next move. Without the restart its first
+   window ends short and the move raises Too_slow. *)
+let test_restart n () =
+  let window = seconds n in
+  Eio_mock.Backend.run_full @@ fun env ->
+  let mono = env#mono_clock in
+  let p = Progress.v ~mono ~min_rate:100 ~window in
+  ignore (Progress.move p (fun () -> 50 * n) : int);
+  Progress.restart p;
+  Eio.Time.Mono.sleep_span mono Mtime.Span.(2 * window);
+  let moved =
+    Progress.move p (fun () ->
+        Eio.Time.Mono.sleep_span mono (quarter window);
+        100 * n)
+  in
+  Alcotest.(check int) "the move after the restart went through" (100 * n) moved
+
 (* Two fibers share one transfer: one waits for bytes that never come, the
    other moves ten times the limit every 0.6 windows. Every window moves
    enough, so neither is cut: the waiting fiber's window, which ended and
@@ -200,6 +219,7 @@ let suite =
         test_burst_then_silence
     @ cases "a peer at the limit goes on" test_steady
     @ cases "the time before the first move counts in no window" test_first_move
+    @ cases "a restarted window starts at its next move" test_restart
     @ cases "two fibers sharing a transfer judge each window once" test_shared
     @ cases "a move that outlasts a window runs once" test_move_runs_once
     @ [
