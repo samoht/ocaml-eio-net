@@ -332,7 +332,7 @@ let test_listen_on_a_unix_path_in_use () =
         "the path reaches the new listener" "second" (Cstruct.to_string buf))
 
 (* Several listeners at one address would need a kernel to spread connections
-   across them, so [reuse_port] is refused, as for datagram sockets. *)
+   across them, so [reuse_port] is refused. *)
 let test_listen_refuses_reuse_port () =
   Eio_mock.Backend.run @@ fun () ->
   Eio.Switch.run @@ fun sw ->
@@ -343,6 +343,44 @@ let test_listen_refuses_reuse_port () =
   with
   | exception Invalid_argument _ -> ()
   | _ -> Alcotest.fail "a listen with reuse_port was accepted"
+
+(* UDP sockets bound to one address with [reuse_port] share it: a datagram
+   goes to the member whose index, in bind order, is its source port modulo
+   their number, so one source always reaches the same member, two
+   consecutive ports two different ones, and a member that closes leaves its
+   share to the others. A socket without [reuse_port] finds the address in
+   use. *)
+let test_datagram_reuse_port () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio_net_mem.v ~clock:(Eio_mock.Clock.Mono.make ()) ~sw () in
+  let udp port = `Udp (Eio.Net.Ipaddr.V4.loopback, port) in
+  let recv sock =
+    let buf = Cstruct.create 64 in
+    let _, n = Eio.Net.recv sock buf in
+    Cstruct.to_string (Cstruct.sub buf 0 n)
+  in
+  let shared () = Eio.Net.datagram_socket ~sw ~reuse_port:true net (udp 9004) in
+  let first = shared () in
+  let second = shared () in
+  (match Eio.Net.datagram_socket ~sw net (udp 9004) with
+  | _ -> Alcotest.fail "a socket without reuse_port joined the group"
+  | exception Eio.Io (Eio.Exn.X (Eio_unix.Unix_error (Unix.EADDRINUSE, _, _)), _)
+    ->
+      ());
+  let a = Eio.Net.datagram_socket ~sw net (udp 49200) in
+  let b = Eio.Net.datagram_socket ~sw net (udp 49201) in
+  Eio.Net.send a ~dst:(udp 9004) [ Cstruct.of_string "even" ];
+  Eio.Net.send b ~dst:(udp 9004) [ Cstruct.of_string "odd" ];
+  Eio.Net.send a ~dst:(udp 9004) [ Cstruct.of_string "even again" ];
+  let one = recv first in
+  let two = recv first in
+  Alcotest.(check (list string))
+    "the first member takes the even port" [ "even"; "even again" ] [ one; two ];
+  Alcotest.(check string) "the second takes the odd one" "odd" (recv second);
+  Eio.Resource.close first;
+  Eio.Net.send a ~dst:(udp 9004) [ Cstruct.of_string "left" ];
+  Alcotest.(check string) "the one left takes all" "left" (recv second)
 
 let is_reset = function
   | Eio.Io (Eio.Net.E (Connection_reset _), _) -> true
@@ -1793,6 +1831,8 @@ let suite =
         test_listen_on_a_unix_path_in_use;
       Alcotest.test_case "listen refuses reuse_port" `Quick
         test_listen_refuses_reuse_port;
+      Alcotest.test_case "reuse_port shares an address by source port" `Quick
+        test_datagram_reuse_port;
       Alcotest.test_case "write after peer close" `Quick
         test_write_after_peer_close;
       Alcotest.test_case "write after peer shuts its receive side" `Quick
