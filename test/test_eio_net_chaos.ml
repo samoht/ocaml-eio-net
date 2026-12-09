@@ -1688,6 +1688,53 @@ let test_listener_failing_then_stall () =
   (* The peer drains until its connection ends, so the case ends it. *)
   Eio.Flow.close flow
 
+(* A lagging listener's cancelled accept ends once its cue resolves and behind
+   the fibers ready by then: one fiber waits on the cue from before the
+   cancellation, and another resolves it after [yields] turns. With no turn
+   the cue resolves before the accept's fiber runs, which catches an accept
+   that ends without yielding; with one it resolves while the accept waits,
+   which catches one that does not wait for its cue. *)
+let test_listener_lagging () =
+  List.iter
+    (fun yields ->
+      let events = ref [] in
+      let note e = events := e :: !events in
+      Eio_mock.Backend.run_full (fun env ->
+          Eio.Switch.run @@ fun sw ->
+          let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, 80) in
+          let cue, resolve = Eio.Promise.create () in
+          let net =
+            Chaos.Listener.lagging ~addr cue
+              (Eio_net_mem.v ~clock:env#mono_clock ~sw ())
+          in
+          let listener =
+            Eio.Net.listen ~sw ~backlog:1 ~reuse_addr:true net addr
+          in
+          Eio.Fiber.fork ~sw (fun () ->
+              Eio.Promise.await cue;
+              note "woken by cue");
+          let go, start = Eio.Promise.create () in
+          Eio.Fiber.fork ~sw (fun () ->
+              Eio.Promise.await go;
+              for _ = 1 to yields do
+                Eio.Fiber.yield ()
+              done;
+              note "cue";
+              Eio.Promise.resolve resolve ());
+          Eio.Fiber.first
+            (fun () ->
+              match Eio.Net.accept ~sw listener with
+              | _ -> Alcotest.fail "accepted with no peer"
+              | exception (Eio.Cancel.Cancelled _ as e) ->
+                  note "accept ended";
+                  raise e)
+            (fun () -> Eio.Promise.resolve start ()));
+      Alcotest.(check (list string))
+        (Fmt.str "order with the cue %d turns late" yields)
+        [ "cue"; "woken by cue"; "accept ended" ]
+        (List.rev !events))
+    [ 0; 1 ]
+
 let suite =
   ( "eio_net_chaos",
     [
@@ -1802,4 +1849,6 @@ let suite =
         test_datagrams_shared_across_domains;
       Alcotest.test_case "connections paired across domains" `Quick
         test_connections_paired_across_domains;
+      Alcotest.test_case "a lagging listener's cancelled accept" `Quick
+        test_listener_lagging;
     ] )

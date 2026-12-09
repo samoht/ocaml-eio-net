@@ -7,6 +7,7 @@
 - `Eio_net.Accept.waiting` runs a handler's wait, a long poll's say, with its connection not counted among the loop's `max_connections`, so connections that wait do not stop it serving others (#24)
 - `Eio_net.Progress.restart` makes a transfer's next move start its window, so a response read after local work is timed from its first byte (#25)
 - `Eio_net_unix.unix_error` reads the errno, operation and argument a raw `Unix.Unix_error` or an Eio error keeps, so a caller can tell one kernel error from another (#26)
+- `Eio_net_chaos.Listener.lagging` ends a cancelled accept late, as eio_linux does, so a test meets the race between a server's stop and its accept loop that eio_posix and the mock backend hide (#27)
 
 ## 0.2.1 (23/11/2026)
 
