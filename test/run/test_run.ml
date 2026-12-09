@@ -402,6 +402,94 @@ let test_a_connection_ending_during_its_shedding () =
   Alcotest.(check bool) "the stalled peer was shed" true !shed;
   check_no_error seen
 
+(* At a bound of one, a connection whose handler waits for what it answers is
+   not counted: a fresh connection is served while it waits, and it is served
+   once its wait ends. A loop that counted the waiting connection would hold
+   the fresh one unserved until the wait ends, as a server that answers at once
+   behind its long polls would. *)
+let test_a_waiting_connection_is_not_counted () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio_net_mem.v ~clock:(Eio_mock.Clock.Mono.make ()) ~sw () in
+  let seen, on_error = errors () in
+  let moved, move = Eio.Promise.create () in
+  let served = ref [] in
+  let wait = function
+    | "wait" -> Eio_net.Accept.waiting (fun () -> Eio.Promise.await moved)
+    | _ -> ()
+  in
+  Eio.Switch.run @@ fun clients ->
+  Eio.Switch.run @@ fun scope ->
+  let listening = scripted ~sw:scope net [] in
+  Eio.Fiber.fork_daemon ~sw:scope (fun () ->
+      Eio_net.Accept.run ~max_connections:1 ~on_error listening
+        (line_server ~served:(fun line ->
+             wait line;
+             served := line :: !served)));
+  Eio.Fiber.fork ~sw:clients (fun () -> ignore (exchange net "wait\n"));
+  settle 1;
+  Alcotest.(check string)
+    "the fresh peer is answered while the other waits" "ok fresh\n"
+    (exchange net "fresh\n");
+  Eio.Promise.resolve move ();
+  settle 1;
+  Alcotest.(check (list string))
+    "the waiting peer is served once its wait ends" [ "wait"; "fresh" ] !served;
+  check_no_error seen
+
+(* A waiting connection is never shed, and one whose wait ends is counted
+   again as an accepted one is: at a bound of one, a stalled peer took the
+   place the waiting one gave back, and is shed for it. *)
+let test_a_wait_that_ends_is_counted () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio_net_mem.v ~clock:(Eio_mock.Clock.Mono.make ()) ~sw () in
+  let seen, on_error = errors () in
+  let moved, move = Eio.Promise.create () in
+  let shed = ref false in
+  let answer = ref "" in
+  Eio.Switch.run @@ fun clients ->
+  Eio.Switch.run @@ fun scope ->
+  let listening = scripted ~sw:scope net [] in
+  Eio.Fiber.fork_daemon ~sw:scope (fun () ->
+      Eio_net.Accept.run ~max_connections:1 ~on_error listening
+        (line_server ~served:(fun _ ->
+             Eio_net.Accept.waiting (fun () -> Eio.Promise.await moved))));
+  Eio.Fiber.fork ~sw:clients (fun () -> answer := exchange net "wait\n");
+  settle 1;
+  stall ~sw:clients net "x" ~on_end:(fun () -> shed := true);
+  settle 1;
+  Alcotest.(check bool) "the stalled peer is served meanwhile" false !shed;
+  Eio.Promise.resolve move ();
+  settle 1;
+  Alcotest.(check bool)
+    "the stalled peer is shed for the waiting one" true !shed;
+  Alcotest.(check string) "the waiting peer is answered" "ok wait\n" !answer;
+  check_no_error seen
+
+(* A handler cancelled while its loop runs ends the loop, which raises the
+   cancellation, rather than ending its connection alone. *)
+let test_a_cancelled_handler_ends_the_loop () =
+  Eio_mock.Backend.run @@ fun () ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio_net_mem.v ~clock:(Eio_mock.Clock.Mono.make ()) ~sw () in
+  let seen, on_error = errors () in
+  let served _ = raise (Eio.Cancel.Cancelled Exit) in
+  let ended = ref false in
+  Eio.Switch.run @@ fun scope ->
+  let listening = scripted ~sw:scope net [] in
+  Eio.Fiber.fork ~sw:scope (fun () ->
+      match
+        Eio_net.Accept.run ~max_connections:4 ~on_error listening
+          (line_server ~served)
+      with
+      | () -> ()
+      | exception Eio.Cancel.Cancelled _ -> ended := true);
+  ignore (exchange net "boom\n");
+  settle 1;
+  Alcotest.(check bool) "the loop ended" true !ended;
+  check_no_error seen
+
 (* A connection whose head is complete is being served and is never shed: a
    peer past [max_connections] waits for one to end. *)
 let complete_heads_are_not_shed n () =
@@ -725,4 +813,10 @@ let suite =
           test_a_connection_shed_after_stop_is_not_reported;
         Alcotest.test_case "stop sheds the incomplete heads" `Quick
           test_stop_sheds_incomplete_heads;
+        Alcotest.test_case "a waiting connection is not counted" `Quick
+          test_a_waiting_connection_is_not_counted;
+        Alcotest.test_case "a wait that ends is counted" `Quick
+          test_a_wait_that_ends_is_counted;
+        Alcotest.test_case "a cancelled handler ends the loop" `Quick
+          test_a_cancelled_handler_ends_the_loop;
       ] )
