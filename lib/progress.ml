@@ -95,6 +95,10 @@ let move t f =
   in
   go ()
 
+let restart t =
+  t.start <- None;
+  t.moved <- 0
+
 let pp ppf t =
   Fmt.pf ppf "<progress: %d B/s over %a>" t.min_rate Mtime.Span.pp t.window
 

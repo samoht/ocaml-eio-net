@@ -42,6 +42,11 @@ val move : t -> (unit -> int) -> int
     cancels every move under way as it ends, each raising {!Too_slow}. An
     exception from [f] propagates. *)
 
+val restart : t -> unit
+(** [restart t] makes [t]'s next move start its window, as its first does: the
+    bytes the current window moved are dropped, and the time until that move,
+    local work between two phases of an exchange, counts in no window. *)
+
 val reader : t -> Bytesrw.Bytes.Reader.t -> Bytesrw.Bytes.Reader.t
 (** [reader t r] is [r], each read a {!move} in [t]. *)
 
