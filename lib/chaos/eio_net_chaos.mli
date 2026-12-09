@@ -790,6 +790,18 @@ module Listener : sig
       stay Unix sockets: a listener that reads its peer's credentials off one is
       served over it. *)
 
+  val lagging :
+    addr:Eio.Net.Sockaddr.stream ->
+    unit Eio.Promise.t ->
+    [> [ `Generic ] Eio.Net.ty ] Eio.Resource.t ->
+    net
+  (** [lagging ~addr cue net] is [net] whose listener at [addr] ends an accept
+      cancelled while it waits only once [cue] resolves, and after the fibers
+      ready by then have run, as eio_linux ends one: the cancellation goes to
+      io_uring, and the accept's fiber resumes on the completion that answers
+      it, in a later round of the scheduler. Every other listener, and every
+      connect, is [net]'s. *)
+
   val stall :
     sw:Eio.Switch.t ->
     _ Eio.Net.t ->
