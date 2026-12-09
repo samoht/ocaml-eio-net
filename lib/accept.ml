@@ -74,6 +74,10 @@ let reading_flow head flow =
 
 type held = { seq : int; loop : int; head : head }
 
+(* Whether a connection holds a slot of its loop: from its accept to its
+   end, but while it is {!waiting}. Only its own fiber changes it. *)
+type slot = { mutable holds : bool }
+
 module Seq_map = Map.Make (Int)
 
 (* The connections every loop of a pool holds, by accept order. Its loops
@@ -106,6 +110,7 @@ let rec update pool f =
 type loop = {
   pool : pool;
   id : int;
+  max : int;
   mutable count : int;
   ended : Eio.Condition.t;
   stopping : bool Atomic.t;
@@ -152,6 +157,24 @@ let free_a_descriptor pool =
     true
   end
 
+(* The loop and the slot of the connection a handler's fiber serves. *)
+let serving : (loop * slot) Eio.Fiber.key = Eio.Fiber.create_key ()
+
+let waiting f =
+  match Eio.Fiber.get serving with
+  | Some (loop, slot) when slot.holds ->
+      slot.holds <- false;
+      loop.count <- loop.count - 1;
+      Eio.Condition.broadcast loop.ended;
+      let v = f () in
+      while loop.count >= loop.max do
+        free_a_slot loop
+      done;
+      loop.count <- loop.count + 1;
+      slot.holds <- true;
+      v
+  | Some _ | None -> f ()
+
 (* Serve [flow] on a fiber of [sw], held in [loop] and its pool until it
    ends. *)
 let fork loop ~sw ~on_error handler flow addr =
@@ -167,10 +190,11 @@ let fork loop ~sw ~on_error handler flow addr =
     }
   in
   let c = { seq; loop = loop.id; head } in
+  let slot = { holds = true } in
   let ended () =
     Eio.Flow.close flow;
     update pool (Seq_map.remove seq);
-    loop.count <- loop.count - 1;
+    if slot.holds then loop.count <- loop.count - 1;
     Atomic.incr pool.ends;
     Eio.Condition.broadcast loop.ended;
     Eio.Condition.broadcast pool.any_ended
@@ -182,7 +206,10 @@ let fork loop ~sw ~on_error handler flow addr =
   Eio.Fiber.fork ~sw (fun () ->
       started := true;
       Fun.protect ~finally:ended @@ fun () ->
-      match handler head flow addr with
+      match
+        Eio.Fiber.with_binding serving (loop, slot) (fun () ->
+            handler head flow addr)
+      with
       | () -> ()
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception e ->
@@ -193,21 +220,23 @@ let fork loop ~sw ~on_error handler flow addr =
 
 let log_error exn = Log.warn (fun m -> m "connection failed: %a" Fmt.exn exn)
 
+(* A new loop of [pool] that serves at most [max] connections. *)
+let loop pool ~max =
+  if max < 1 then
+    Fmt.invalid_arg
+      "Eio_net.Accept.run: max_connections is %d, must be positive" max;
+  {
+    pool;
+    id = Atomic.fetch_and_add pool.next 1;
+    max;
+    count = 0;
+    ended = Eio.Condition.create ();
+    stopping = Atomic.make false;
+  }
+
 let run ?stop ?(on_error = log_error) ?(pool = pool ()) ?(classify = classify)
     ~max_connections listening handler =
-  if max_connections < 1 then
-    Fmt.invalid_arg
-      "Eio_net.Accept.run: max_connections is %d, must be positive"
-      max_connections;
-  let loop =
-    {
-      pool;
-      id = Atomic.fetch_and_add pool.next 1;
-      count = 0;
-      ended = Eio.Condition.create ();
-      stopping = Atomic.make false;
-    }
-  in
+  let loop = loop pool ~max:max_connections in
   (* The connections are forked on a switch of the loop's own, so they end
      with it. *)
   Eio.Switch.run ~name:"Eio_net.Accept.run" @@ fun sw ->
