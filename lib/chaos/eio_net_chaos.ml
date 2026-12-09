@@ -114,9 +114,10 @@ module Listener = struct
   (* A network over [net] whose listener at [addr] fails its accepts with each
      scripted exception in turn, once its cue resolves, and otherwise accepts
      from [net]'s. A cue resolved already fails the accept before it races the
-     inner one, which could take a peer the failure would then drop. The
-     network keeps [net]'s tag, so a listener that needs a Unix socket gets
-     one. *)
+     inner one, which could take a peer the failure would then drop. With
+     [lag], an accept cancelled while it waits ends once [lag] resolves, behind
+     the fibers ready by then. The network keeps [net]'s tag, so a listener
+     that needs a Unix socket gets one. *)
   module Failing (T : sig
     type tag = private [> `Generic ]
   end) =
@@ -127,13 +128,27 @@ module Listener = struct
       type t = {
         inner : tag Eio.Net.listening_socket_ty Eio.Resource.t;
         failures : (unit Eio.Promise.t * exn) list ref;
+        lag : unit Eio.Promise.t option;
       }
 
       let fail t rest exn =
         t.failures := rest;
         raise exn
 
+      let lagged t f =
+        match t.lag with
+        | None -> f ()
+        | Some cue -> (
+            try f ()
+            with Eio.Cancel.Cancelled _ as e ->
+              let bt = Printexc.get_raw_backtrace () in
+              Eio.Cancel.protect (fun () ->
+                  Eio.Promise.await cue;
+                  Eio.Fiber.yield ());
+              Printexc.raise_with_backtrace e bt)
+
       let accept t ~sw =
+        lagged t @@ fun () ->
         match !(t.failures) with
         | [] -> Eio.Net.accept ~sw t.inner
         | (cue, exn) :: rest when Eio.Promise.is_resolved cue -> fail t rest exn
@@ -159,6 +174,7 @@ module Listener = struct
         net : tag Eio.Net.ty Eio.Resource.t;
         addr : Eio.Net.Sockaddr.stream;
         failures : (unit Eio.Promise.t * exn) list ref;
+        lag : unit Eio.Promise.t option;
       }
 
       let listen t ~reuse_addr ~reuse_port ~backlog ~sw addr =
@@ -166,7 +182,8 @@ module Listener = struct
           Eio.Net.listen ~reuse_addr ~reuse_port ~backlog ~sw t.net addr
         in
         if Eio_net_addr.equal_sockaddr addr t.addr then
-          Eio.Resource.T ({ Socket.inner; failures = t.failures }, socket)
+          Eio.Resource.T
+            ({ Socket.inner; failures = t.failures; lag = t.lag }, socket)
         else inner
 
       let connect t ~bind_to ~options ~sw addr =
@@ -193,7 +210,8 @@ module Listener = struct
   let failing ~addr failures (net : [> [ `Generic ] Eio.Net.ty ] Eio.Resource.t)
       : net =
     Eio.Resource.T
-      ({ Generic.Net.net :> net; addr; failures = ref failures }, Generic.net)
+      ( { Generic.Net.net :> net; addr; failures = ref failures; lag = None },
+        Generic.net )
 
   let failing_unix ~addr failures
       (net : [> [ `Generic | `Unix ] Eio.Net.ty ] Eio.Resource.t) :
@@ -203,8 +221,15 @@ module Listener = struct
           Unix_tagged.Net.net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
           addr;
           failures = ref failures;
+          lag = None;
         },
         Unix_tagged.net )
+
+  let lagging ~addr cue (net : [> [ `Generic ] Eio.Net.ty ] Eio.Resource.t) :
+      net =
+    Eio.Resource.T
+      ( { Generic.Net.net :> net; addr; failures = ref []; lag = Some cue },
+        Generic.net )
 
   let stall ~sw net addr data ~on_end =
     Eio.Fiber.fork ~sw (fun () ->
